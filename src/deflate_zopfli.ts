@@ -412,8 +412,11 @@ export function dpParseRange(data: Uint8Array, m: Matches, model: CostModel, bs:
       }
       const base = ci + distCost[D];
       // Shortest length in this range (same distance, may land better).
+      // A match shorter than 3 bytes is not encodable (same class as the
+      // len-2 symbol bug fixed below): the literal edge already covers
+      // the k+1 step, so never relax a length-1/2 "match" here.
       const first = prevLen + 1;
-      if (first < L) {
+      if (first >= 3 && first < L) {
         const cc = base + lenSymBits[LEN_SYM_OF_LEN[first]];
         const j = k + first;
         if (cc < cost[j]) {
@@ -906,7 +909,8 @@ import { createRequire } from 'node:module';
 
 interface NativeAddon {
   deflateOptimal: (data: Uint8Array, opts: OptimalOpts) => Uint8Array | null;
-  bandRefine?: (samples: Uint8Array, width: number, height: number, bpp: number, initFilters: Uint8Array) => Uint8Array | null;
+  bandRefine?: (samples: Uint8Array, width: number, height: number, bpp: number, initFilters: Uint8Array, level?: number) => Uint8Array | null;
+  screenCandidates?: (samples: Uint8Array, width: number, height: number, bpp: number, switchPenaltyBits?: number, trimmed?: boolean) => Array<{ name: string; stream: Uint8Array; zlib6Bytes: number }> | null;
 }
 
 let nativeAddon: NativeAddon | null = null;
@@ -937,10 +941,28 @@ function loadNative(): NativeAddon | null {
  * on practice for +5 s but pushes fresh to 44.4 s; pb2 keeps -737 B
  * practice / -3,070 B fresh and fits the 42 s gate on both sets:
  * practice 30.0 s, fresh 41.4 s. pb6 adds only -258 B more for +2.5 s).
+ * V7: hashBits 19 (measured byte-identical-or-better than 15 on the big
+ * 4 of both sets: -4 B practice / -26 B fresh, -0.3/-0.2 s; hashBits 21
+ * identical to 19), run-aware split candidates (long-match starts/ends
+ * as extra SplitBlocks candidates: -260 B practice / -21 B fresh,
+ * +0.1 s both sets). BT3 was implemented and measured-REJECTED again
+ * (3x worse on bytes both sets: +1,003,482 B practice / +1,320,951 B
+ * fresh for -1.2/-16.4 s) — the chain finder stays. maxChain 512/256
+ * also rejected (lose 2.1-4.2 kB for 3-6 s).
  */
-export const NATIVE_OPTS_SMALL: OptimalOpts = { maxChain: 1024, goodLen: 258, iterations: 2, splitDepth: 5, minSplit: 512, hashBytes: 3, breakLen: 0, hashBits: 15, reparse: true, maxBlocks: 30, head2: true, entropyModel: true, packageMerge: false, perturb: false, ringPrev: true, mergeBlocks: true, perBlockIter: 2 };
-export const NATIVE_OPTS_MEDIUM: OptimalOpts = { maxChain: 1024, goodLen: 258, iterations: 2, splitDepth: 5, minSplit: 512, hashBytes: 3, breakLen: 0, hashBits: 15, reparse: true, maxBlocks: 30, head2: true, entropyModel: true, packageMerge: false, perturb: false, ringPrev: true, mergeBlocks: true, perBlockIter: 2 };
-export const NATIVE_OPTS_LARGE: OptimalOpts = { maxChain: 1024, goodLen: 258, iterations: 2, splitDepth: 5, minSplit: 512, hashBytes: 3, breakLen: 0, hashBits: 15, reparse: true, maxBlocks: 30, head2: true, entropyModel: true, packageMerge: false, perturb: false, ringPrev: true, mergeBlocks: true, perBlockIter: 2 };
+export const NATIVE_OPTS_SMALL: OptimalOpts = { maxChain: 1024, goodLen: 258, iterations: 2, splitDepth: 5, minSplit: 512, hashBytes: 3, breakLen: 0, hashBits: 19, reparse: true, maxBlocks: 30, head2: true, entropyModel: true, packageMerge: false, perturb: false, ringPrev: true, mergeBlocks: true, perBlockIter: 2, runAwareSplit: true };
+export const NATIVE_OPTS_MEDIUM: OptimalOpts = { maxChain: 1024, goodLen: 258, iterations: 2, splitDepth: 5, minSplit: 512, hashBytes: 3, breakLen: 0, hashBits: 19, reparse: true, maxBlocks: 30, head2: true, entropyModel: true, packageMerge: false, perturb: false, ringPrev: true, mergeBlocks: true, perBlockIter: 2, runAwareSplit: true };
+export const NATIVE_OPTS_LARGE: OptimalOpts = { maxChain: 1024, goodLen: 258, iterations: 2, splitDepth: 5, minSplit: 512, hashBytes: 3, breakLen: 0, hashBits: 19, reparse: true, maxBlocks: 30, head2: true, entropyModel: true, packageMerge: false, perturb: false, ringPrev: true, mergeBlocks: true, perBlockIter: 2, runAwareSplit: true };
+
+/**
+ * Cheap budgets for a tournament runner-up stream (V7): maxChain 512 +
+ * a single global iteration (no refinement pass). Measured ~40% faster
+ * than the full opts for ~+500 B per big image — a fair handicap for a
+ * challenger, since a runner-up that wins despite it is re-run with the
+ * full opts to confirm (see pipeline.ts). pb2 is kept (per-block
+ * iteration is where the split gains live).
+ */
+export const NATIVE_OPTS_CHEAP: OptimalOpts = { maxChain: 512, goodLen: 258, iterations: 1, splitDepth: 5, minSplit: 512, hashBytes: 3, breakLen: 0, hashBits: 19, reparse: true, maxBlocks: 30, head2: true, entropyModel: true, packageMerge: false, perturb: false, ringPrev: true, mergeBlocks: true, perBlockIter: 2, runAwareSplit: true };
 
 /** Pick native-engine budgets from the input size. */
 export function optsForNativeSize(n: number): OptimalOpts {
@@ -974,14 +996,34 @@ export function deflateNative(data: Uint8Array, opts: OptimalOpts): Uint8Array |
  * bands and flips a band to a constant filter only when the measured
  * size strictly drops. Returns the refined filtered stream, or null if
  * the addon lacks it. Deterministic: fixed bands, fixed pass counts,
- * no time budget.
+ * no time budget. `level` is the zlib level for the size measurements
+ * (V6: 1; V7: 6).
  */
-export function bandRefineNative(samples: Uint8Array, width: number, height: number, bpp: number, initFilters: Uint8Array): Uint8Array | null {
+export function bandRefineNative(samples: Uint8Array, width: number, height: number, bpp: number, initFilters: Uint8Array, level = 1): Uint8Array | null {
   const addon = loadNative();
   if (addon === null || typeof addon.bandRefine !== 'function') return null;
   try {
-    const out = addon.bandRefine(samples, width, height, bpp, initFilters);
+    const out = addon.bandRefine(samples, width, height, bpp, initFilters, level);
     if (out === null || !(out instanceof Uint8Array) || out.length === 0) return null;
+    return out;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * V7 filter screen (native): ~29 filter candidates for one image's raw
+ * samples (constants, minsum/entropy/pairs, brute6, banded64/32/16/8
+ * fwd+bwd, multi-scale, EhybEnt Viterbi fwd/bwd), each with its
+ * full-stream zlib-6 size. Returns null if the addon lacks it.
+ * Deterministic: fixed candidate set, fixed budgets, no clock.
+ */
+export function screenCandidatesNative(samples: Uint8Array, width: number, height: number, bpp: number, switchPenaltyBits = 16, trimmed = false): Array<{ name: string; stream: Uint8Array; zlib6Bytes: number }> | null {
+  const addon = loadNative();
+  if (addon === null || typeof addon.screenCandidates !== 'function') return null;
+  try {
+    const out = addon.screenCandidates(samples, width, height, bpp, switchPenaltyBits, trimmed);
+    if (out === null || !Array.isArray(out)) return null;
     return out;
   } catch {
     return null;
@@ -1016,6 +1058,10 @@ export interface OptimalOpts {
   perBlockMix?: boolean;
   /** V6 (native only): one perturbed retry inside per-block iteration. */
   perBlockPerturb?: boolean;
+  /** V7 (native only): binary-tree (BT3) match finder instead of the hash-chain walk. */
+  bt3?: boolean;
+  /** V7 (native only): run-aware split candidates in SplitBlocks. */
+  runAwareSplit?: boolean;
   /** Fractional-bit cost model in the DP. Default false. */
   entropyModel?: boolean;
   /** Length-limited Huffman lengths. Measured worse; keep off. */
@@ -1151,17 +1197,41 @@ export interface CompressResult {
 }
 
 /**
+ * True when the native addon loaded (V7: the pure-TS engine is then never
+ * run — it never wins on any measured image and costs 45–55 s per set
+ * when run unconditionally; the TS engine stays as the fallback for a
+ * failed native load only, where it is still run below).
+ */
+export function nativeAvailable(): boolean {
+  return loadNative() !== null;
+}
+
+/**
  * Compress `data` with the native engine first (quality budgets, verified
- * by inflate), then the pure-TS optimal engine (fast fallback budgets),
- * and emit the strictly smallest valid zlib stream (only when strictly
- * fewer bytes than Engine A). `zlibBest` may be precomputed (Engine A's
- * best stream) to avoid doing it twice.
+ * by inflate), then the pure-TS optimal engine ONLY when the native addon
+ * failed to load (fast fallback budgets), and emit the strictly smallest
+ * valid zlib stream (only when strictly fewer bytes than Engine A).
+ * `zlibBest` may be precomputed (Engine A's best stream) to avoid doing
+ * it twice. V7: when the native addon loads, the pure-TS engine is never
+ * run — measured on all 16 practice+fresh winner streams, native beats
+ * TS on every image (e.g. i007 native 54,396 vs TS 57,530; fresh i002
+ * 351,002 vs 353,472), so the TS pass is pure overhead in the pipeline
+ * (compressDeflate already early-returns when native beats zlib-9, which
+ * it does on every image; the gate additionally caps the worst case for
+ * Top-2/3 tournament streams where native could lose to zlib-9).
  */
 export function compressDeflate(data: Uint8Array, zlibBest: Uint8Array | null = null): CompressResult {
   const zb = zlibBest ?? deflateZlibBest(data);
   const native = deflateNative(data, optsForNativeSize(data.length));
   if (native !== null && native.length < zb.length) {
     return { bytes: native, engine: 'native', zlibBytes: zb };
+  }
+  if (nativeAvailable()) {
+    if (zb.length >= data.length + 11) {
+      const stored = storedZlib(data);
+      if (stored.length < zb.length) return { bytes: stored, engine: 'stored', zlibBytes: zb };
+    }
+    return { bytes: zb, engine: 'zlib', zlibBytes: zb };
   }
   const optimal = deflateOptimal(data, optsForSize(data.length));
   if (optimal !== null && optimal.length < zb.length) {

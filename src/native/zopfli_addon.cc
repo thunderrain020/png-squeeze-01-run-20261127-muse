@@ -401,6 +401,15 @@ struct Opts {
   bool perBlockMix = false;
   /** V6: one perturbed retry inside per-block iteration after a stall. */
   bool perBlockPerturb = false;
+  /** V7: binary-tree (BT3) match finder instead of the hash-chain walk.
+      Positions sharing a 3-byte hash live in a binary tree ordered by
+      suffix; a descent visits O(log n) nodes instead of up to maxChain
+      chain links. The DP sees the same milestone layout as the chain
+      finder (see BuildMilestones). */
+  bool bt3 = false;
+  /** V7: add run-aware split candidates (starts/ends of len >= 32
+      matches) to SplitBlocks' candidate grid. */
+  bool runAwareSplit = false;
 };
 
 // Length of the longest common prefix of data[a..] and data[b..],
@@ -535,6 +544,181 @@ static Matches FindMatches(const uint8_t* data, size_t n, const Opts& o) {
   return m;
 }
 
+// ---- BT3 binary-tree match finder (V7) ----
+// Same milestone output as FindMatches, but positions sharing a 3-byte
+// hash live in a binary tree ordered by suffix, so a descent visits
+// O(log n) nodes instead of up to maxChain chain links. Descent is
+// capped (kBtSteps) for both search and insertion; when the cap is hit
+// before an empty slot is found the position is simply not inserted —
+// run positions are highly redundant, so skipping an insert never makes
+// the output wrong, only (possibly) slightly larger. Deterministic:
+// fixed step cap, fixed tie-breaking (equal suffixes go right, except a
+// suffix that ends the stream, which is the shorter — hence smaller —
+// one and goes left).
+
+// Build sublen milestones from (len, dist) candidates: for each distinct
+// length L (ascending), D(L) = min distance among candidates with len >= L.
+// The frontier is the set of lengths where D strictly decreases when
+// walking from the longest length down; the DP uses milestone r for
+// lengths (prevLen, L_r] at D_r, which is exactly the smallest distance
+// achieving at least that length. At most kMilPerPos entries, always
+// keeping the longest and preferring the smallest distances. Returns the
+// milestone count; outLen/outDist are ascending by length.
+static int BuildMilestones(const int* cLen, const int* cDist, int nc,
+                           uint16_t* outLen, uint16_t* outDist) {
+  if (nc == 0) return 0;
+  // Sort candidates by length descending, distance ascending (insertion
+  // sort; nc is small and fixed).
+  int idx[64];
+  for (int i = 0; i < nc; i++) idx[i] = i;
+  for (int i = 1; i < nc; i++) {
+    int t = idx[i], j = i - 1;
+    while (j >= 0 && (cLen[idx[j]] < cLen[t] ||
+                      (cLen[idx[j]] == cLen[t] && cDist[idx[j]] > cDist[t]))) {
+      idx[j + 1] = idx[j];
+      j--;
+    }
+    idx[j + 1] = t;
+  }
+  // Frontier, in descending length order.
+  int fLen[64], fDist[64], nf = 0;
+  int bestD = 0x7fffffff;
+  int i = 0;
+  while (i < nc) {
+    int L = cLen[idx[i]];
+    int dmin = cDist[idx[i]];
+    int j = i;
+    while (j < nc && cLen[idx[j]] == L) {
+      if (cDist[idx[j]] < dmin) dmin = cDist[idx[j]];
+      j++;
+    }
+    if (dmin < bestD) {
+      fLen[nf] = L;
+      fDist[nf] = dmin;
+      nf++;
+      bestD = dmin;
+    }
+    i = j;
+  }
+  // Cap at kMilPerPos: keep the longest (f[0]) plus the smallest-distance
+  // entries, then emit ascending by length.
+  int keep[64];
+  int nk = 0;
+  if (nf <= kMilPerPos) {
+    for (int k = 0; k < nf; k++) keep[nk++] = k;
+  } else {
+    keep[nk++] = 0;  // longest
+    // Smallest distances first (f is descending length, so distances are
+    // ascending along f — the tail holds the smallest distances).
+    for (int k = nf - 1; nk < kMilPerPos; k--) keep[nk++] = k;
+  }
+  // Sort the kept indices by length ascending.
+  for (int a = 1; a < nk; a++) {
+    int t = keep[a], b = a - 1;
+    while (b >= 0 && fLen[keep[b]] > fLen[t]) {
+      keep[b + 1] = keep[b];
+      b--;
+    }
+    keep[b + 1] = t;
+  }
+  for (int k = 0; k < nk; k++) {
+    outLen[k] = (uint16_t)fLen[keep[k]];
+    outDist[k] = (uint16_t)fDist[keep[k]];
+  }
+  return nk;
+}
+
+static Matches FindMatchesBT3(const uint8_t* data, size_t n, const Opts& o) {
+  const int hashSize = 1 << o.hashBits;
+  const int hashMask = hashSize - 1;
+  auto hashAt = [&](size_t i) -> int {
+    if (o.hashBytes == 4) {
+      uint8_t b3 = i + 3 < n ? data[i + 3] : 0;
+      return ((data[i] << 12) ^ (data[i + 1] << 8) ^ (data[i + 2] << 4) ^ b3) & hashMask;
+    }
+    return ((data[i] << 10) ^ (data[i + 1] << 5) ^ data[i + 2]) & hashMask;
+  };
+  std::vector<int32_t> head(hashSize, -1);
+  // Binary-tree children per position (left = smaller suffix).
+  std::vector<int32_t> left(n, -1), right(n, -1);
+  std::vector<uint16_t> same(n + 1, 0);
+  for (size_t ii = n; ii-- > 0;) {
+    size_t i = ii;
+    same[i] = (i + 1 < n && data[i] == data[i + 1])
+        ? (uint16_t)std::min<int>(same[i + 1] + 1, 258)
+        : 1;
+  }
+  const int kBtSteps = 32;
+  Matches m;
+  m.milLen.assign(n * kMilPerPos, 0);
+  m.milDist.assign(n * kMilPerPos, 0);
+  m.nMil.assign(n, 0);
+  int cLen[64];
+  int cDist[64];
+  for (size_t i = 0; i + 2 < n; i++) {
+    int h = hashAt(i);
+    int maxLen = (int)std::min<size_t>(258, n - i);
+    int nc = 0;
+    // A run's best match is at distance 1; record it directly (the
+    // descent may never visit the neighbouring position). Only valid
+    // when the run continues backward (data[i-1] == data[i]): at a run
+    // start the distance-1 "match" would reference a different byte.
+    if (same[i] >= 3 && i > 0 && data[i - 1] == data[i]) {
+      cLen[nc] = std::min<int>(same[i], maxLen);
+      cDist[nc] = 1;
+      nc++;
+    }
+    int32_t node = head[h];
+    int32_t parent = -1;
+    int parentDir = 0;
+    int steps = 0;
+    bool inserted = false;
+    while (node >= 0 && steps < kBtSteps) {
+      steps++;
+      int len = ExtendMatch(data, (size_t)node, i, 0, maxLen);
+      int dist = (int)i - (int)node;
+      // DEFLATE's window is 32768: never record a match farther back
+      // (the chain finder breaks the walk at the same bound). Without
+      // this, distCost[D]/DIST_SYM_OF_DIST[D] are read out of bounds.
+      if (len >= 3 && dist <= 32768 && nc < 64) {
+        cLen[nc] = len;
+        cDist[nc] = dist;
+        nc++;
+      }
+      parent = node;
+      if (len >= maxLen) {
+        // Suffixes agree for maxLen bytes: the shorter suffix (the one
+        // ending the stream) is smaller; otherwise go right.
+        if (i + (size_t)len >= n) {
+          parentDir = -1;
+          node = left[node];
+        } else {
+          parentDir = 1;
+          node = right[node];
+        }
+      } else if (data[i + (size_t)len] < data[(size_t)node + len]) {
+        parentDir = -1;
+        node = left[node];
+      } else {
+        parentDir = 1;
+        node = right[node];
+      }
+      if (node < 0) {
+        if (parentDir < 0) left[parent] = (int32_t)i;
+        else right[parent] = (int32_t)i;
+        inserted = true;
+        break;
+      }
+    }
+    if (!inserted && parent < 0) head[h] = (int32_t)i;  // empty bucket
+    // (Step cap hit with no empty slot: skip the insert — bounded work.)
+    int nm = BuildMilestones(cLen, cDist, nc, &m.milLen[i * kMilPerPos],
+                             &m.milDist[i * kMilPerPos]);
+    m.nMil[i] = (uint8_t)nm;
+  }
+  return m;
+}
+
 // ---- Cost model ----
 struct CostModel {
   int32_t litCost[256];
@@ -657,7 +841,13 @@ static Parse DpParseRange(const uint8_t* data, const Matches& m, const CostModel
       }
       const int32_t base = ci + model.distCost[D];
       const int first = prevLen + 1;
-      if (first < L) {
+      // A match shorter than 3 bytes is not encodable (same class as the
+      // len-2 symbol bug fixed below): the literal edge already covers
+      // the k+1 step, so never relax a length-1/2 "match" here. Without
+      // this guard a cheap small-distance milestone (e.g. BT3's distance-1
+      // run candidate) can win the k+1 step and the emitter writes it as
+      // length 3, corrupting the stream (Adler mismatch on inflate).
+      if (first >= 3 && first < L) {
         const int32_t cc = base + model.lenSymBits[kLenSymOfLen[first]];
         const int j = k + first;
         if (cc < cost[j]) {
@@ -935,7 +1125,7 @@ static int BlockCostsFromFreqs(const Freqs& f, BlockCost* outBc) {
   return best;
 }
 
-static std::vector<std::pair<int, int>> SplitBlocks(const Parse& p, int maxDepth, int minSize, int maxBlocks) {
+static std::vector<std::pair<int, int>> SplitBlocks(const Parse& p, int maxDepth, int minSize, int maxBlocks, bool runAware) {
   std::map<std::pair<int, int>, int> cache;
   auto costOf = [&](int s, int e) -> int {
     auto key = std::make_pair(s, e);
@@ -974,6 +1164,27 @@ static std::vector<std::pair<int, int>> SplitBlocks(const Parse& p, int maxDepth
     for (int mid = s + step; mid < e; mid += step) {
       if (mid - s < minSize || e - mid < minSize) continue;
       if (std::find(cands.begin(), cands.end(), mid) == cands.end()) cands.push_back(mid);
+    }
+    // Run-aware candidates (V7): symbol indices at the start and end of
+    // long matches (len >= 32) — natural distribution-change points the
+    // fixed grid can miss. Capped at 128 per node (evenly spaced when
+    // there are more), so the candidate count stays bounded.
+    if (runAware) {
+      std::vector<int> ra;
+      for (int i = s; i < e; i++) {
+        if (p.lit[i] < 0 && p.len[i] >= 32) {
+          ra.push_back(i);
+          if (i + 1 < e) ra.push_back(i + 1);
+        }
+      }
+      if (!ra.empty()) {
+        size_t stride = ra.size() > 128 ? (ra.size() + 127) / 128 : 1;
+        for (size_t k = 0; k < ra.size(); k += stride) {
+          int mid = ra[k];
+          if (mid - s < minSize || e - mid < minSize) continue;
+          if (std::find(cands.begin(), cands.end(), mid) == cands.end()) cands.push_back(mid);
+        }
+      }
     }
     std::sort(cands.begin(), cands.end());
     const Freqs total = RangeFreqs(p, s, e);
@@ -1388,7 +1599,7 @@ static bool ComputeParse(const uint8_t* data, size_t n, const Opts& opts,
                          std::vector<std::pair<int, int>>& finalBlocks) {
   InitTables();
   g_usePackageMerge = opts.packageMerge;
-  Matches m = FindMatches(data, n, opts);
+  Matches m = opts.bt3 ? FindMatchesBT3(data, n, opts) : FindMatches(data, n, opts);
   // Dual basin: fixed seed and Laplace seed; keep the minimum-bit parse.
   // The Laplace basin only runs on streams > 1 MB: it never wins on small
   // streams in practice (i001 0 B, i004 +2,122 B, i005 +3 B, i008 +22 B
@@ -1402,7 +1613,7 @@ static bool ComputeParse(const uint8_t* data, size_t n, const Opts& opts,
     if (ExactParseBits(parseB) < ExactParseBits(parseA)) parse = parseB;
   }
   std::vector<std::pair<int, int>> blocks;
-  if (opts.splitDepth > 0) blocks = SplitBlocks(parse, opts.splitDepth, opts.minSplit, opts.maxBlocks);
+  if (opts.splitDepth > 0) blocks = SplitBlocks(parse, opts.splitDepth, opts.minSplit, opts.maxBlocks, opts.runAwareSplit);
   else blocks.emplace_back(0, parse.count);
   if (opts.mergeBlocks && blocks.size() > 1) {
     std::vector<std::pair<int, int>> merged = MergeAdjacentBlocks(parse, blocks);
@@ -1522,6 +1733,8 @@ napi_value DeflateOptimal(napi_env env, napi_callback_info info) {  size_t argc 
       o.mergeBlocks = GetOptBool(env, args[1], "mergeBlocks", o.mergeBlocks);
       o.perBlockMix = GetOptBool(env, args[1], "perBlockMix", o.perBlockMix);
       o.perBlockPerturb = GetOptBool(env, args[1], "perBlockPerturb", o.perBlockPerturb);
+      o.bt3 = GetOptBool(env, args[1], "bt3", o.bt3);
+      o.runAwareSplit = GetOptBool(env, args[1], "runAwareSplit", o.runAwareSplit);
     }
   }
   std::vector<uint8_t> out = DeflateOptimalNative((const uint8_t*)data, length, o);
@@ -1574,6 +1787,8 @@ napi_value DebugParse(napi_env env, napi_callback_info info) {
       o.mergeBlocks = GetOptBool(env, args[1], "mergeBlocks", o.mergeBlocks);
       o.perBlockMix = GetOptBool(env, args[1], "perBlockMix", o.perBlockMix);
       o.perBlockPerturb = GetOptBool(env, args[1], "perBlockPerturb", o.perBlockPerturb);
+      o.bt3 = GetOptBool(env, args[1], "bt3", o.bt3);
+      o.runAwareSplit = GetOptBool(env, args[1], "runAwareSplit", o.runAwareSplit);
     }
   }
   Parse p;
@@ -1674,14 +1889,62 @@ napi_value FilterCandidates(napi_env env, napi_callback_info info) {
   return arr;
 }
 
+// V7 screen: one FilterTable + one ZlibSizer, ~29 candidates ranked by
+// full-stream zlib-6 size. Args: samples Buffer, width, height, bpp,
+// optional switchPenaltyBits (default 16), optional trimmed (default false).
+// Returns an array of { name, stream: Buffer, zlib6Bytes }.
+napi_value ScreenCandidates(napi_env env, napi_callback_info info) {
+  size_t argc = 6;
+  napi_value args[6];
+  if (napi_get_cb_info(env, info, &argc, args, nullptr, nullptr) != napi_ok) return nullptr;
+  if (argc < 4) return nullptr;
+  napi_typedarray_type type;
+  size_t length = 0;
+  void* data = nullptr;
+  napi_value arraybuffer;
+  size_t byteOffset = 0;
+  if (napi_get_typedarray_info(env, args[0], &type, &length, &data, &arraybuffer, &byteOffset) != napi_ok) return nullptr;
+  if (type != napi_uint8_array || data == nullptr) return nullptr;
+  int32_t width = 0, height = 0, bpp = 0;
+  if (napi_get_value_int32(env, args[1], &width) != napi_ok) return nullptr;
+  if (napi_get_value_int32(env, args[2], &height) != napi_ok) return nullptr;
+  if (napi_get_value_int32(env, args[3], &bpp) != napi_ok) return nullptr;
+  if (width <= 0 || height <= 0 || bpp <= 0) return nullptr;
+  if (length < (size_t)width * (size_t)height * (size_t)bpp) return nullptr;
+  int32_t switchPenaltyBits = 16;
+  if (argc >= 5) napi_get_value_int32(env, args[4], &switchPenaltyBits);
+  bool trimmed = false;
+  if (argc >= 6) {
+    bool b = false;
+    if (napi_get_value_bool(env, args[5], &b) == napi_ok) trimmed = b;
+  }
+  std::vector<ScreenCandidate> cands = ::ScreenCandidates((const uint8_t*)data, width, height, bpp, (int)switchPenaltyBits, trimmed);
+  napi_value arr;
+  if (napi_create_array_with_length(env, cands.size(), &arr) != napi_ok) return nullptr;
+  for (size_t i = 0; i < cands.size(); i++) {
+    napi_value obj, buf, name, zb;
+    void* bufData = nullptr;
+    if (napi_create_buffer_copy(env, cands[i].stream.size(), cands[i].stream.data(), &bufData, &buf) != napi_ok) return nullptr;
+    if (napi_create_string_utf8(env, cands[i].name.c_str(), NAPI_AUTO_LENGTH, &name) != napi_ok) return nullptr;
+    if (napi_create_double(env, (double)cands[i].zlib6Bytes, &zb) != napi_ok) return nullptr;
+    if (napi_create_object(env, &obj) != napi_ok) return nullptr;
+    if (napi_set_named_property(env, obj, "name", name) != napi_ok) return nullptr;
+    if (napi_set_named_property(env, obj, "stream", buf) != napi_ok) return nullptr;
+    if (napi_set_named_property(env, obj, "zlib6Bytes", zb) != napi_ok) return nullptr;
+    if (napi_set_element(env, arr, (uint32_t)i, obj) != napi_ok) return nullptr;
+  }
+  return arr;
+}
+
 } // namespace
 
 // Band refiner (F3) for an image's raw samples. Args: samples Buffer,
-// width, height, bpp, initFilters Buffer (one filter byte per row).
+// width, height, bpp, initFilters Buffer (one filter byte per row),
+// optional level (zlib level for the size measurements, default 1).
 // Returns the refined filtered stream as a Buffer.
 napi_value BandRefine(napi_env env, napi_callback_info info) {
-  size_t argc = 5;
-  napi_value args[5];
+  size_t argc = 6;
+  napi_value args[6];
   if (napi_get_cb_info(env, info, &argc, args, nullptr, nullptr) != napi_ok) return nullptr;
   if (argc < 5) return nullptr;
   napi_typedarray_type type;
@@ -1701,8 +1964,11 @@ napi_value BandRefine(napi_env env, napi_callback_info info) {
   if (napi_get_typedarray_info(env, args[4], &type, &flen, &fdata, &arraybuffer, &byteOffset) != napi_ok) return nullptr;
   if (type != napi_uint8_array || fdata == nullptr) return nullptr;
   if (flen < (size_t)height) return nullptr;
+  int32_t level = 1;
+  if (argc >= 6) napi_get_value_int32(env, args[5], &level);
+  if (level < 1 || level > 9) level = 1;
   std::vector<uint8_t> stream = ::BandRefine((const uint8_t*)data, width, height, bpp,
-                                             (const uint8_t*)fdata, flen);
+                                             (const uint8_t*)fdata, flen, (int)level);
   napi_value buf;
   void* bufData = nullptr;
   if (napi_create_buffer_copy(env, stream.size(), stream.data(), &bufData, &buf) != napi_ok) return nullptr;
@@ -1725,5 +1991,8 @@ NAPI_MODULE_INIT() {
   napi_value fn5;
   if (napi_create_function(env, "debugParse", NAPI_AUTO_LENGTH, DebugParse, nullptr, &fn5) != napi_ok) return nullptr;
   if (napi_set_named_property(env, exports, "debugParse", fn5) != napi_ok) return nullptr;
+  napi_value fn6;
+  if (napi_create_function(env, "screenCandidates", NAPI_AUTO_LENGTH, ScreenCandidates, nullptr, &fn6) != napi_ok) return nullptr;
+  if (napi_set_named_property(env, exports, "screenCandidates", fn6) != napi_ok) return nullptr;
   return exports;
 }

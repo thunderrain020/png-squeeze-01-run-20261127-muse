@@ -6,12 +6,9 @@ import { formsOf } from './color_reduce.ts';
 import type { Form } from './color_reduce.ts';
 import { filterImage } from './filters.ts';
 import type { FilterChoice } from './filters.ts';
-import { compressDeflate, deflateZlibBest, bandRefineNative } from './deflate_zopfli.ts';
+import { compressDeflate, deflateZlibBest, screenCandidatesNative } from './deflate_zopfli.ts';
 import type { CompressResult } from './deflate_zopfli.ts';
 import { encodePng } from './png_io.ts';
-
-/** Streams at or above this size get the band-refined challenger run. */
-export const TOURNAMENT_MIN_STREAM = 2_000_000;
 
 export interface PipelineOpts {
   paletteChoices: FilterChoice[];
@@ -47,93 +44,106 @@ export interface ImageResult {
   runnerUp: { bytes: number; filter: string; engine: string } | null;
   /** Per-form/per-choice fast-zlib screen sizes (tuning diagnostics). */
   report: Array<{ colourType: number; order: string; choice: string; screenBytes: number }>;
+  /** Native screen's Top-8 candidates per RGB/RGBA form (name + zlib-6 PNG bytes). */
+  screenReport: Array<{ name: string; zlib6Bytes: number }>;
 }
 
 interface Candidate {
   form: Form;
   stream: Uint8Array;
-  choice: FilterChoice;
+  name: string;
   screenBytes: number;
 }
 
 /**
  * Compress one RGBA image losslessly: enumerate colour-type forms and
  * filter candidates, screen each with fast zlib, then run the dual
- * DEFLATE engine on the screen winner only. On large streams, a
- * band-refined challenger stream is also run through the full engine
- * and the smaller output wins (deterministic size budget only).
+ * DEFLATE engine on the screen winner. On RGB/RGBA forms (bpp >= 3) a
+ * trimmed native screen (banded64/32/16/8 fwd+bwd, multi-scale fwd/bwd
+ * H {4,8,16}, brute6, const-0 — 16 candidates) runs as well, SKIPPED
+ * for a form whose cheap-screen best already exceeds 150,000 B: on
+ * such large-output forms the screen is expensive (zlib-6 time scales
+ * with output size — fresh i002's screen is 11.6 s) and its Top-1
+ * value is ~zero (fresh i002: -90 B; practice i006: +122 B
+ * regression), while below the threshold it carries the big wins
+ * (practice i002 -987 B, i003 -1,693 B). Grey (bpp 1) and palette
+ * forms keep the cheap screen only (measured gains there are
+ * <= ~100 B for 2-13 s of screen time). Top-1 only: a second DEFLATE
+ * pass (Top-2) was measured and REJECTED for the shipped pipeline —
+ * it costs ~20 s/set and pushes runtime over the 60 s cap, and it
+ * does not reliably capture the winner anyway (fresh i003's true
+ * winner is pool #3). NEITHER zlib-6 nor zlib-9 ranks reliably (fresh
+ * i006: both rank const-0 first, but it is the WORST of the Top-3
+ * under DEFLATE, -2,051 B behind banded8-bwd — that win is knowingly
+ * left on the table for runtime). A handicapped (cheap-opts)
+ * runner-up was also measured and REJECTED: its +851/+2,040 B
+ * handicap on i006/i007 exceeds the typical runner-up advantage, so
+ * it never wins. The EhybEnt Viterbi + minsum/entropy/pairs +
+ * constants 1..4 are NOT in the trimmed screen: none ever wins a
+ * screen on either set (EhybEnt best is +145/+367 behind the
+ * banded/ms winner on i007/i003, and it even loses to the V6 winner
+ * on i007), and the two Viterbi passes are ~half the screen time.
  */
 export function compressImage(rgba: Uint8Array, width: number, height: number, opts: PipelineOpts = DEFAULT_OPTS): ImageResult {
   const forms = formsOf(rgba, width, height);
-  let best: Candidate | null = null;
+  // Cheap screen (V6) over all forms: baseline + fallback when the
+  // native screen is unavailable.
+  const pool: Candidate[] = [];
   const report: ImageResult['report'] = [];
+  const cheapBest = new Map<Form, number>();
   for (const form of forms) {
     const choices = form.colourType === 3 ? opts.paletteChoices : opts.channelChoices;
+    let best = Infinity;
     for (const choice of choices) {
       const stream = filterImage(form.samples, width, height, form.bpp, choice);
       const screenBytes = deflateSync(stream, { level: opts.screenLevel, memLevel: 8 }).length + form.chunkBytes;
       report.push({ colourType: form.colourType, order: form.order, choice: String(choice), screenBytes });
-      if (best === null || screenBytes < best.screenBytes) {
-        best = { form, stream, choice, screenBytes };
-      }
+      pool.push({ form, stream, name: String(choice), screenBytes });
+      if (screenBytes < best) best = screenBytes;
+    }
+    cheapBest.set(form, best);
+  }
+  // Trimmed native screen on RGB/RGBA forms only, skipped when the
+  // form's cheap-screen best exceeds 150,000 B (see the header comment).
+  const NATIVE_SCREEN_SKIP_BYTES = 150000;
+  let screenReport: ImageResult['screenReport'] = [];
+  for (const form of forms) {
+    if (form.colourType === 3 || form.bpp < 3) continue;
+    if ((cheapBest.get(form) ?? Infinity) > NATIVE_SCREEN_SKIP_BYTES) continue;
+    const cands = screenCandidatesNative(form.samples, width, height, form.bpp, 16, true);
+    if (cands === null) continue;
+    const sorted = [...cands].sort((a, b) => a.zlib6Bytes - b.zlib6Bytes);
+    for (const c of sorted.slice(0, 8)) {
+      screenReport.push({ name: `ct${form.colourType}/${form.order}:${c.name}`, zlib6Bytes: c.zlib6Bytes + form.chunkBytes });
+    }
+    for (const c of cands) {
+      pool.push({ form, stream: c.stream, name: c.name, screenBytes: c.zlib6Bytes + form.chunkBytes });
     }
   }
-  if (best === null) throw new Error('no candidate form');
+  // Rank by screen bytes; the winner is the single best distinct stream.
+  pool.sort((a, b) => a.screenBytes - b.screenBytes);
+  const best = pool[0];
+  if (best === undefined) throw new Error('no candidate form');
   const zlibBytes = deflateZlibBest(best.stream);
-  let comp: CompressResult = opts.useOptimal
+  const comp: CompressResult = opts.useOptimal
     ? compressDeflate(best.stream, zlibBytes)
     : { bytes: zlibBytes, engine: 'zlib', zlibBytes };
-  let filter = String(best.choice);
-  let runnerUp: ImageResult['runnerUp'] = null;
-  // Challenger: band-refined filters from the screen winner, run through
-  // the full engine on large streams only; the smaller output wins.
-  // V6: OFF by default — measured +766 pts on practice but +12.2 s and
-  // +2,720 pts on fresh but +8.6 s, pushing both sets over the 42 s
-  // gate (practice 45.1 s, fresh 53.0 s). The DEFLATE-only config is
-  // the ship default (practice 32.9 s, fresh 44.4 s). Opt in with
-  // PNG_V6_TOURNAMENT=1. A zlib-9 decider runs the full engine on the
-  // challenger only when its zlib-9 size beats the winner's (measured
-  // 8/8 correct for winner-vs-refined; the estimator is 1/8 and must
-  // NOT be used here). The multi-scale / Viterbi candidates were
-  // measured and dropped: the refined stream beats or matches them on
-  // every image where either wins.
-  if (opts.useOptimal && process.env.PNG_V6_TOURNAMENT === '1' && best.stream.length >= TOURNAMENT_MIN_STREAM) {
-    const rowBytes = width * best.form.bpp;
-    const stride = rowBytes + 1;
-    const initFilters = new Uint8Array(height);
-    for (let r = 0; r < height; r++) initFilters[r] = best.stream[r * stride];
-    const refined = bandRefineNative(best.form.samples, width, height, best.form.bpp, initFilters);
-    if (refined !== null && refined.length === best.stream.length) {
-      let same = true;
-      for (let i = 0; i < refined.length; i++) if (refined[i] !== best.stream[i]) { same = false; break; }
-      if (!same) {
-        const z9Refined = deflateZlibBest(refined);
-        if (z9Refined.length < comp.zlibBytes.length) {
-          const compF3 = compressDeflate(refined, z9Refined);
-          const pngF3 = encodePng(width, height, best.form, compF3.bytes);
-          const pngBest = encodePng(width, height, best.form, comp.bytes);
-          if (pngF3.length < pngBest.length) {
-            runnerUp = { bytes: pngBest.length, filter, engine: comp.engine };
-            comp = compF3;
-            filter = `${filter}+F3`;
-          } else {
-            runnerUp = { bytes: pngF3.length, filter: `${filter}+F3`, engine: compF3.engine };
-          }
-        }
-      }
-    }
-  }
-  const png = encodePng(width, height, best.form, comp.bytes);
-  const zlib9Png = encodePng(width, height, best.form, comp.zlibBytes);
+  const filter = best.name;
+  const runnerUp: ImageResult['runnerUp'] = null;
+  const pngBest = encodePng(width, height, best.form, comp.bytes);
+  const winForm = best.form;
+  const png = pngBest;
+  const zlib9Png = encodePng(width, height, winForm, comp.zlibBytes);
   return {
     png,
     bytes: png.length,
-    colourType: best.form.colourType,
-    order: best.form.order,
+    colourType: winForm.colourType,
+    order: winForm.order,
     filter,
     engine: comp.engine,
     zlib9PngBytes: zlib9Png.length,
     runnerUp,
     report,
+    screenReport,
   };
 }

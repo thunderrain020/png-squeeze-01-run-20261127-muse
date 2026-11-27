@@ -85,6 +85,14 @@ for (const inst of manifest.instances) {
     const mark = r.screenBytes === best ? ' *' : '  ';
     console.log(`      ${mark} ct${r.colourType} ${r.order.padEnd(8)} ${r.choice.padEnd(7)} screen ${grouped(r.screenBytes)}`);
   }
+  // V7 native screen table (RGB/RGBA forms only): Top-8 by zlib-6.
+  if (result.screenReport.length > 0) {
+    const sBest = Math.min(...result.screenReport.map((r) => r.zlib6Bytes));
+    for (const r of result.screenReport) {
+      const mark = r.zlib6Bytes === sBest ? ' *' : '  ';
+      console.log(`      ${mark} screen ${r.name.padEnd(24)} zlib6 ${grouped(r.zlib6Bytes)}`);
+    }
+  }
 }
 
 const mean = totalScore / manifest.instances.length;
