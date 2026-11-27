@@ -92,3 +92,16 @@ const totalScoreOut = Math.floor(mean * 1000 + 0.5);
 console.log(`TOTAL  score ${totalScoreOut} (mean ${mean.toFixed(1)} pts/inst)  bytes ${grouped(totalBytes)}  scale ${grouped(totalScale)} (${(100 * totalBytes / totalScale).toFixed(1)}% of scale)`);
 if (totalV1 > 0) console.log(`       V1 bytes ${grouped(totalV1)} -> V2 bytes ${grouped(totalBytes)} (delta -${grouped(totalV1 - totalBytes)}, ${((100 * (totalV1 - totalBytes)) / totalV1).toFixed(1)}%)`);
 console.log(`       baseline ${grouped(totalBaseline)}  zlib9 ${grouped(totalZlib9)}  runtime ${(totalMs / 1000).toFixed(1)}s`);
+
+// Ablation table (V5 §4): if PNG_V5_ABLATE_JSON points at a JSON file with
+// measured rows { label, bytes, score, runtime } for this set, print it.
+const ablatePath = process.env.PNG_V5_ABLATE_JSON ?? '';
+if (ablatePath) {
+  const rows = JSON.parse(readFileSync(ablatePath, 'utf8')) as Array<{ label: string; bytes?: number; score?: number; runtime: string; note?: string }>;
+  console.log('ABLATION (this set; bytes = PNG total, score = kit score)');
+  for (const r of rows) {
+    const b = r.bytes === undefined ? '-'.padStart(9) : grouped(r.bytes).padStart(9);
+    const s = r.score === undefined ? '-'.padStart(7) : grouped(r.score).padStart(7);
+    console.log(`  ${r.label.padEnd(28)} ${b}  ${s}  ${r.runtime.padStart(8)}${r.note ? `  ${r.note}` : ''}`);
+  }
+}

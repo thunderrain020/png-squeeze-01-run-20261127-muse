@@ -435,6 +435,12 @@ export function dpParseRange(data: Uint8Array, m: Matches, model: CostModel, bs:
         const hi = LEN_BASE[s] + ((1 << LEN_EXTRA[s]) - 1);
         const l = L < hi ? L : hi;
         if (l <= prevLen) continue;
+        // A match shorter than 3 bytes is not encodable in DEFLATE: near
+        // a block end the clamped L can be 1 or 2, and relaxing it would
+        // record a length-2 "match" that the emitter writes as length 3,
+        // corrupting the stream (found 2026-11-27 in the C++ port on i006
+        // ms-fwd-4). The literal edge already covers the k+1 step.
+        if (l < 3) continue;
         const cc = base + lenSymBits[s];
         const j = k + l;
         if (cc < cost[j]) {
@@ -900,6 +906,7 @@ import { createRequire } from 'node:module';
 
 interface NativeAddon {
   deflateOptimal: (data: Uint8Array, opts: OptimalOpts) => Uint8Array | null;
+  bandRefine?: (samples: Uint8Array, width: number, height: number, bpp: number, initFilters: Uint8Array) => Uint8Array | null;
 }
 
 let nativeAddon: NativeAddon | null = null;
@@ -923,10 +930,12 @@ function loadNative(): NativeAddon | null {
  * ~2x faster than the TS engine, so it can afford deeper chains and
  * more refinement passes. The TS fallback keeps the faster budgets
  * (optsForSize) so a failed native load still fits the wall.
+ * V5: chain 1024 on all sizes, 2 iterations (measured equal-or-better
+ * than 4 and ~30% faster).
  */
-export const NATIVE_OPTS_SMALL: OptimalOpts = { maxChain: 1024, goodLen: 258, iterations: 6, splitDepth: 5, minSplit: 512, hashBytes: 3, breakLen: 0, hashBits: 21, reparse: true, maxBlocks: 30 };
-export const NATIVE_OPTS_MEDIUM: OptimalOpts = { maxChain: 256, goodLen: 258, iterations: 4, splitDepth: 5, minSplit: 512, hashBytes: 3, breakLen: 0, hashBits: 21, reparse: true, maxBlocks: 30 };
-export const NATIVE_OPTS_LARGE: OptimalOpts = { maxChain: 128, goodLen: 258, iterations: 4, splitDepth: 5, minSplit: 512, hashBytes: 3, breakLen: 0, hashBits: 21, reparse: true, maxBlocks: 30 };
+export const NATIVE_OPTS_SMALL: OptimalOpts = { maxChain: 1024, goodLen: 258, iterations: 2, splitDepth: 5, minSplit: 512, hashBytes: 3, breakLen: 0, hashBits: 21, reparse: true, maxBlocks: 30, head2: true, entropyModel: true, packageMerge: false, perturb: false };
+export const NATIVE_OPTS_MEDIUM: OptimalOpts = { maxChain: 1024, goodLen: 258, iterations: 2, splitDepth: 5, minSplit: 512, hashBytes: 3, breakLen: 0, hashBits: 21, reparse: true, maxBlocks: 30, head2: true, entropyModel: true, packageMerge: false, perturb: false };
+export const NATIVE_OPTS_LARGE: OptimalOpts = { maxChain: 1024, goodLen: 258, iterations: 2, splitDepth: 5, minSplit: 512, hashBytes: 3, breakLen: 0, hashBits: 21, reparse: true, maxBlocks: 30, head2: true, entropyModel: true, packageMerge: false, perturb: false };
 
 /** Pick native-engine budgets from the input size. */
 export function optsForNativeSize(n: number): OptimalOpts {
@@ -955,6 +964,25 @@ export function deflateNative(data: Uint8Array, opts: OptimalOpts): Uint8Array |
   }
 }
 
+/**
+ * Filter refinement (native): starting from `initFilters`, sweeps fixed
+ * bands and flips a band to a constant filter only when the measured
+ * size strictly drops. Returns the refined filtered stream, or null if
+ * the addon lacks it. Deterministic: fixed bands, fixed pass counts,
+ * no time budget.
+ */
+export function bandRefineNative(samples: Uint8Array, width: number, height: number, bpp: number, initFilters: Uint8Array): Uint8Array | null {
+  const addon = loadNative();
+  if (addon === null || typeof addon.bandRefine !== 'function') return null;
+  try {
+    const out = addon.bandRefine(samples, width, height, bpp, initFilters);
+    if (out === null || !(out instanceof Uint8Array) || out.length === 0) return null;
+    return out;
+  } catch {
+    return null;
+  }
+}
+
 export interface OptimalOpts {
   maxChain: number;
   goodLen: number;
@@ -971,6 +999,14 @@ export interface OptimalOpts {
   reparse: boolean;
   /** Maximum blocks after splitting (default 15). */
   maxBlocks: number;
+  /** Second hash chain. Default false. */
+  head2?: boolean;
+  /** Fractional-bit cost model in the DP. Default false. */
+  entropyModel?: boolean;
+  /** Length-limited Huffman lengths. Measured worse; keep off. */
+  packageMerge?: boolean;
+  /** Cost-model perturbation after a stall. Measured no gain; keep off. */
+  perturb?: boolean;
 }
 
 /**

@@ -23,3 +23,10 @@ double EstimateCost(const uint8_t* data, size_t n);
 // candidates and runs full optimal DEFLATE on the best.
 std::vector<FilterCandidate> FilterCandidates(const uint8_t* samples, int width,
                                               int height, int bpp);
+
+// Filter refiner: starting from `initFilters` (one filter byte per row),
+// sweep fixed bands, replacing each band with the constant filter that
+// strictly reduces the measured size. Returns the refined filtered
+// stream (height * (1 + rowBytes)).
+std::vector<uint8_t> BandRefine(const uint8_t* samples, int width, int height, int bpp,
+                                const uint8_t* initFilters, size_t initLen);

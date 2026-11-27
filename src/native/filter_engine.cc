@@ -335,7 +335,18 @@ static std::vector<uint8_t> MultiScalePass(const uint8_t* samples, int width, in
     scorer.SetWindow(std::vector<uint8_t>(chosen.begin() + (ptrdiff_t)wStart, chosen.end()));
     int bestF = 0;
     int64_t bestScore = INT64_MAX;
+    // Snapped Exact-Up: if every row in the strip is identical to its
+    // predecessor, filter 2 (Up) makes the whole strip zero bytes.
+    bool allSameAsPrev = r0 > 0;
+    for (int r = r0; allSameAsPrev && r < r1; r++) {
+      if (std::memcmp(samples + (size_t)r * rowBytes,
+                      samples + (size_t)(r - 1) * rowBytes, (size_t)rowBytes) != 0)
+        allSameAsPrev = false;
+    }
     std::vector<uint8_t> cand((size_t)rows * stride);
+    if (allSameAsPrev) {
+      bestF = 2;
+    } else
     for (int f = 0; f < 5; f++) {
       for (int r = r0; r < r1; r++) {
         size_t off = (size_t)(r - r0) * stride;
@@ -372,10 +383,101 @@ static std::vector<uint8_t> MultiScalePass(const uint8_t* samples, int width, in
   return out;
 }
 
+// ---- Filter refiner ----
+// Refines an initial per-row filter array in fixed bands, accepting a
+// flip only when it strictly reduces the measured size. Deterministic.
+#include <zlib.h>
+
+static size_t Zlib1Size(const uint8_t* data, size_t n) {
+  uLongf bound = compressBound((uLong)n);
+  std::vector<uint8_t> out(bound);
+  uLongf outLen = bound;
+  if (compress2(out.data(), &outLen, data, (uLong)n, 1) != Z_OK) return SIZE_MAX;
+  return (size_t)outLen;
+}
+
+static std::vector<uint8_t> BuildStream(const uint8_t* samples, int width, int height,
+                                        int bpp, const uint8_t* filters) {
+  const int rowBytes = width * bpp;
+  const int stride = rowBytes + 1;
+  std::vector<uint8_t> out((size_t)height * stride);
+  std::vector<uint8_t> filtRow((size_t)rowBytes);
+  for (int r = 0; r < height; r++) {
+    const uint8_t* row = samples + (size_t)r * rowBytes;
+    const uint8_t* prev = r > 0 ? samples + (size_t)(r - 1) * rowBytes : nullptr;
+    FilterRow(filters[r], row, prev, rowBytes, bpp, filtRow.data());
+    size_t off = (size_t)r * stride;
+    out[off] = filters[r];
+    std::memcpy(&out[off + 1], filtRow.data(), (size_t)rowBytes);
+  }
+  return out;
+}
+
+std::vector<uint8_t> BandRefine(const uint8_t* samples, int width, int height, int bpp,
+                                const uint8_t* initFilters, size_t initLen) {
+  const int rowBytes = width * bpp;
+  const int stride = rowBytes + 1;
+  std::vector<uint8_t> filters(initFilters, initFilters + initLen);
+  if ((int)filters.size() != height) return BuildStream(samples, width, height, bpp, filters.data());
+  std::vector<uint8_t> stream = BuildStream(samples, width, height, bpp, filters.data());
+  std::vector<uint8_t> bandBuf;
+  std::vector<uint8_t> filtRow((size_t)rowBytes);
+  const int kLookRows = 8;
+  for (int band : {32, 16, 8}) {
+    int step = std::max(1, band / 2);
+    for (int r0 = 0; r0 < height; r0 += step) {
+      int r1 = std::min(height, r0 + band);
+      size_t bandOff = (size_t)r0 * stride;
+      size_t bandLen = (size_t)(r1 - r0) * stride;
+      size_t ctxStart = bandOff > 32768 ? bandOff - 32768 : 0;
+      size_t ctxLen = bandOff - ctxStart;
+      int lookEnd = std::min(height, r1 + kLookRows);
+      size_t lookOff = (size_t)r1 * stride;
+      size_t lookLen = (size_t)(lookEnd - r1) * stride;
+      // Current band score (with the band's present, possibly mixed, filters).
+      bandBuf.clear();
+      bandBuf.insert(bandBuf.end(), stream.begin() + (ptrdiff_t)ctxStart,
+                     stream.begin() + (ptrdiff_t)(ctxStart + ctxLen));
+      bandBuf.insert(bandBuf.end(), stream.begin() + (ptrdiff_t)bandOff,
+                     stream.begin() + (ptrdiff_t)(bandOff + bandLen));
+      bandBuf.insert(bandBuf.end(), stream.begin() + (ptrdiff_t)lookOff,
+                     stream.begin() + (ptrdiff_t)(lookOff + lookLen));
+      size_t bestSize = Zlib1Size(bandBuf.data(), bandBuf.size());
+      int bestF = -1;
+      // Try each constant filter for the whole band.
+      for (int f = 0; f < 5; f++) {
+        bandBuf.clear();
+        bandBuf.insert(bandBuf.end(), stream.begin() + (ptrdiff_t)ctxStart,
+                       stream.begin() + (ptrdiff_t)(ctxStart + ctxLen));
+        for (int r = r0; r < r1; r++) {
+          const uint8_t* row = samples + (size_t)r * rowBytes;
+          const uint8_t* prev = r > 0 ? samples + (size_t)(r - 1) * rowBytes : nullptr;
+          FilterRow(f, row, prev, rowBytes, bpp, filtRow.data());
+          bandBuf.push_back((uint8_t)f);
+          bandBuf.insert(bandBuf.end(), filtRow.begin(), filtRow.end());
+        }
+        bandBuf.insert(bandBuf.end(), stream.begin() + (ptrdiff_t)lookOff,
+                       stream.begin() + (ptrdiff_t)(lookOff + lookLen));
+        size_t s = Zlib1Size(bandBuf.data(), bandBuf.size());
+        if (s < bestSize) {
+          bestSize = s;
+          bestF = f;
+        }
+      }
+      if (bestF >= 0) {
+        for (int r = r0; r < r1; r++) filters[r] = (uint8_t)bestF;
+        stream = BuildStream(samples, width, height, bpp, filters.data());
+      }
+    }
+  }
+  return stream;
+}
+
 std::vector<FilterCandidate> FilterCandidates(const uint8_t* samples, int width,
                                               int height, int bpp) {
   std::vector<FilterCandidate> out;
-  for (int H : {4, 8, 16}) {
+  // Windowed per-row selectors, H = window height in rows, both directions.
+  for (int H : {1, 4, 8, 16, 32}) {
     for (bool fwd : {true, false}) {
       FilterCandidate c;
       c.name = std::string("ms-") + (fwd ? "fwd-" : "bwd-") + std::to_string(H);

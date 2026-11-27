@@ -11,6 +11,7 @@
 #include "filter_engine.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <functional>
@@ -70,8 +71,7 @@ static uint32_t Adler32(const uint8_t* data, size_t n) {
 // ---- Huffman code lengths (two-queue + zlib overflow redistribution) ----
 // Faithful port of huffmanLengths(): same tie-breaking, same overflow
 // count (every node deeper than maxBits, leaves and internal alike).
-static std::vector<uint8_t> HuffmanLengths(const std::vector<uint32_t>& freq, int maxBits) {
-  const int n = (int)freq.size();
+static std::vector<uint8_t> HuffmanLengthsTQ(const std::vector<uint32_t>& freq, int maxBits) {  const int n = (int)freq.size();
   std::vector<uint8_t> lens(n, 0);
   std::vector<int> leaves;
   for (int i = 0; i < n; i++) if (freq[i] > 0) leaves.push_back(i);
@@ -157,6 +157,152 @@ static std::vector<uint8_t> HuffmanLengths(const std::vector<uint32_t>& freq, in
   return lens;
 }
 
+// ---- Length-limited Huffman lengths (package-merge) ----
+// Optimal code lengths for `freq` with at most `maxBits` bits. Same
+// result as the two-queue + overflow fix when the unconstrained tree
+// already fits, strictly optimal when it does not. Scratch arena reused
+// across calls (single-threaded addon; deterministic).
+struct PMNode {
+  size_t weight = 0;
+  int32_t tail = -1;  // index into the pool, -1 = none
+  int32_t count = 0;  // leaf symbol index, or leaves before this chain
+};
+
+struct PMArena {
+  std::vector<PMNode> pool;
+  size_t next = 0;
+  std::vector<PMNode> leaves;
+  // lists[l][0..1]: two lookahead chains per level.
+  std::vector<std::array<int32_t, 2>> lists;
+};
+
+static void PMBoundary(PMArena& a, const std::vector<PMNode>& leaves, int numsymbols, int index) {
+  int lastcount = a.pool[a.lists[index][1]].count;
+  if (index == 0 && lastcount >= numsymbols) return;
+  int32_t newIdx = (int32_t)a.next++;
+  int32_t oldIdx = a.lists[index][1];
+  a.lists[index][0] = oldIdx;
+  a.lists[index][1] = newIdx;
+  if (index == 0) {
+    a.pool[newIdx].weight = leaves[lastcount].weight;
+    a.pool[newIdx].count = lastcount + 1;
+    a.pool[newIdx].tail = -1;
+  } else {
+    size_t sum = a.pool[a.lists[index - 1][0]].weight + a.pool[a.lists[index - 1][1]].weight;
+    if (lastcount < numsymbols && sum > leaves[lastcount].weight) {
+      a.pool[newIdx].weight = leaves[lastcount].weight;
+      a.pool[newIdx].count = lastcount + 1;
+      a.pool[newIdx].tail = a.pool[oldIdx].tail;
+    } else {
+      a.pool[newIdx].weight = sum;
+      a.pool[newIdx].count = lastcount;
+      a.pool[newIdx].tail = a.lists[index - 1][1];
+      PMBoundary(a, leaves, numsymbols, index - 1);
+      PMBoundary(a, leaves, numsymbols, index - 1);
+    }
+  }
+}
+
+static std::vector<uint8_t> HuffmanLengthsPM(const std::vector<uint32_t>& freq, int maxBits) {
+  const int n = (int)freq.size();
+  std::vector<uint8_t> lens(n, 0);
+  std::vector<int> syms;
+  for (int i = 0; i < n; i++) if (freq[i] > 0) syms.push_back(i);
+  const int numsymbols = (int)syms.size();
+  if (numsymbols == 0) return lens;
+  if (numsymbols == 1) {
+    lens[syms[0]] = 1;
+    return lens;
+  }
+  if (numsymbols == 2) {
+    lens[syms[0]] = 1;
+    lens[syms[1]] = 1;
+    return lens;
+  }
+  if ((1 << maxBits) < numsymbols) return HuffmanLengthsTQ(freq, maxBits);
+  int mb = maxBits;
+  if (numsymbols - 1 < mb) mb = numsymbols - 1;
+  // Leaves sorted by (weight, symbol) ascending.
+  std::vector<PMNode> leaves(numsymbols);
+  for (int i = 0; i < numsymbols; i++) {
+    leaves[i].weight = freq[syms[i]];
+    leaves[i].count = syms[i];
+  }
+  std::sort(leaves.begin(), leaves.end(), [](const PMNode& a, const PMNode& b) {
+    if (a.weight != b.weight) return a.weight < b.weight;
+    return a.count < b.count;
+  });
+  static thread_local PMArena arena;
+  // Reuse the pool across calls: nodes are fully overwritten before use,
+  // so only grow the vector (never re-zero it per call).
+  const size_t needPool = (size_t)mb * 2 * (size_t)numsymbols + 4;
+  if (arena.pool.size() < needPool) arena.pool.resize(needPool);
+  arena.next = 0;
+  arena.lists.assign(mb, {0, 0});
+  int32_t node0 = (int32_t)arena.next++;
+  int32_t node1 = (int32_t)arena.next++;
+  arena.pool[node0].weight = leaves[0].weight;
+  arena.pool[node0].count = 1;
+  arena.pool[node0].tail = -1;
+  arena.pool[node1].weight = leaves[1].weight;
+  arena.pool[node1].count = 2;
+  arena.pool[node1].tail = -1;
+  for (int i = 0; i < mb; i++) {
+    arena.lists[i][0] = node0;
+    arena.lists[i][1] = node1;
+  }
+  const int runs = 2 * numsymbols - 4;
+  for (int i = 0; i < runs - 1; i++) PMBoundary(arena, leaves, numsymbols, mb - 1);
+  // BoundaryPMFinal.
+  {
+    int index = mb - 1;
+    int lastcount = arena.pool[arena.lists[index][1]].count;
+    size_t sum = arena.pool[arena.lists[index - 1][0]].weight + arena.pool[arena.lists[index - 1][1]].weight;
+    if (lastcount < numsymbols && sum > leaves[lastcount].weight) {
+      int32_t newIdx = (int32_t)arena.next;
+      int32_t oldTail = arena.pool[arena.lists[index][1]].tail;
+      arena.lists[index][1] = newIdx;
+      arena.pool[newIdx].weight = 0;
+      arena.pool[newIdx].count = lastcount + 1;
+      arena.pool[newIdx].tail = oldTail;
+    } else {
+      arena.pool[arena.lists[index][1]].tail = arena.lists[index - 1][1];
+    }
+  }
+  // Extract bit lengths from the last chain of the last list.
+  int counts[16] = {0};
+  unsigned end = 16;
+  unsigned ptr = 15;
+  unsigned value = 1;
+  {
+    std::vector<int> chainCounts;
+    for (int32_t node = arena.lists[mb - 1][1]; node >= 0; node = arena.pool[node].tail) {
+      chainCounts.push_back(arena.pool[node].count);
+    }
+    // counts[] holds the chain's counts from the deepest level up.
+    int k = 0;
+    for (int i = (int)chainCounts.size() - 1; i >= 0; i--) counts[--end] = chainCounts[k++];
+    (void)k;
+  }
+  int val = counts[15];
+  while (ptr >= end) {
+    for (; val > counts[ptr - 1]; val--) {
+      lens[leaves[val - 1].count] = (uint8_t)value;
+    }
+    ptr--;
+    value++;
+  }
+  return lens;
+}
+
+// Dispatcher: package-merge when the opts flag asks for it (set per
+// DeflateOptimalNative call), else the two-queue + overflow fix.
+static bool g_usePackageMerge = false;
+static std::vector<uint8_t> HuffmanLengths(const std::vector<uint32_t>& freq, int maxBits) {
+  if (g_usePackageMerge) return HuffmanLengthsPM(freq, maxBits);
+  return HuffmanLengthsTQ(freq, maxBits);
+}
+
 // Canonical Huffman codes for `lens`.
 static void CanonicalCodes(const std::vector<uint8_t>& lens, std::vector<uint32_t>& codes) {
   int maxBits = 1;
@@ -237,6 +383,10 @@ struct Opts {
   int hashBits = 21;
   bool reparse = true;
   int maxBlocks = 30;
+  bool packageMerge = false;
+  bool perturb = false;
+  bool entropyModel = false;
+  bool head2 = false;
 };
 
 static Matches FindMatches(const uint8_t* data, size_t n, const Opts& o) {
@@ -251,10 +401,13 @@ static Matches FindMatches(const uint8_t* data, size_t n, const Opts& o) {
   };
   std::vector<int32_t> head(hashSize, -1);
   std::vector<int32_t> prev(n, -1);
-  for (size_t i = 0; i < n; i++) {
-    int h = i + 2 < n ? hashAt(i) : 0;
-    prev[i] = head[h];
-    head[h] = (int32_t)i;
+  // Second chain, keyed by (run-length bucket XOR hash). Only built when
+  // the flag is on.
+  std::vector<int32_t> head2;
+  std::vector<int32_t> prev2;
+  if (o.head2) {
+    head2.assign(hashSize, -1);
+    prev2.assign(n, -1);
   }
   std::vector<uint16_t> same(n + 1, 0);
   for (size_t ii = n; ii-- > 0;) {
@@ -262,6 +415,16 @@ static Matches FindMatches(const uint8_t* data, size_t n, const Opts& o) {
     same[i] = (i + 1 < n && data[i] == data[i + 1])
         ? (uint16_t)std::min<int>(same[i + 1] + 1, 258)
         : 1;
+  }
+  for (size_t i = 0; i < n; i++) {
+    int h = i + 2 < n ? hashAt(i) : 0;
+    prev[i] = head[h];
+    head[h] = (int32_t)i;
+    if (o.head2) {
+      int h2 = i + 2 < n ? (((same[i] - 3) & 255) ^ h) & hashMask : 0;
+      prev2[i] = head2[h2];
+      head2[h2] = (int32_t)i;
+    }
   }
   Matches m;
   m.milLen.assign(n * kMilPerPos, 0);
@@ -273,12 +436,22 @@ static Matches FindMatches(const uint8_t* data, size_t n, const Opts& o) {
     int nr = 0;
     bool hasLongest = false;
     int32_t j = prev[i];
+    const std::vector<int32_t>* prevPtr = &prev;
+    bool onChain2 = false;
     int chain = o.maxChain;
     while (j >= 0 && chain-- > 0) {
       int dist = (int)i - (int)j;
       if (dist > 32768) break;
       if (bl > 0 && bl < maxLen && data[j + bl] != data[i + bl]) {
-        j = prev[j];
+        // Switch to the second chain once the best match already covers
+        // the whole run at this position.
+        if (o.head2 && !onChain2 && bl >= same[i]) {
+          j = prev2[i];
+          prevPtr = &prev2;
+          onChain2 = true;
+          continue;
+        }
+        j = (*prevPtr)[j];
         continue;
       }
       int len = 0;
@@ -308,7 +481,15 @@ static Matches FindMatches(const uint8_t* data, size_t n, const Opts& o) {
         if (o.breakLen > 0 && len >= o.breakLen) break;
         if (len >= o.goodLen) chain >>= 2;
       }
-      j = prev[j];
+      // Switch to the second chain once the best match already covers
+      // the whole run at this position.
+      if (o.head2 && !onChain2 && bl >= same[i]) {
+        j = prev2[i];
+        prevPtr = &prev2;
+        onChain2 = true;
+        continue;
+      }
+      j = (*prevPtr)[j];
     }
     m.nMil[i] = (uint8_t)(nr + (hasLongest ? 1 : 0));
   }
@@ -334,6 +515,41 @@ static CostModel CostModelFromLengths(const std::vector<uint8_t>& litLens,
     int s = kDistSymOfDist[d];
     int db = distLens[s] > 0 ? distLens[s] : 12;
     cm.distCost[d] = db + kDistExtra[s];
+  }
+  cm.distCost[0] = 0;
+  return cm;
+}
+
+// Fractional-bit cost model, scaled by 16: DP costs are in 1/16-bit
+// units. Smoothing (+1 per symbol) keeps unseen symbols finite.
+// The final parse is still scored by exact integer Huffman bits
+// (ExactParseBits), so this only changes which parse the DP prefers.
+static const int kCostScale = 16;
+static CostModel CostModelFromEntropy(const std::vector<uint32_t>& litFreq,
+                                      const std::vector<uint32_t>& distFreq) {
+  CostModel cm;
+  uint64_t litTotal = 0;
+  for (int i = 0; i < 286; i++) litTotal += litFreq[i];
+  const double log2tot = std::log2((double)litTotal + 286.0);
+  auto entCost = [&](uint32_t f) -> int32_t {
+    double c = log2tot - std::log2((double)f + 1.0);
+    if (c < 0) c = 0;
+    return (int32_t)std::llround(c * kCostScale);
+  };
+  for (int i = 0; i < 256; i++) cm.litCost[i] = entCost(litFreq[i]);
+  for (int s = 0; s < 29; s++)
+    cm.lenSymBits[s] = entCost(litFreq[257 + s]) + kLenExtra[s] * kCostScale;
+  uint64_t distTotal = 0;
+  for (int i = 0; i < 30; i++) distTotal += distFreq[i];
+  const double log2dtot = std::log2((double)distTotal + 30.0);
+  auto entDist = [&](uint32_t f) -> int32_t {
+    double c = log2dtot - std::log2((double)f + 1.0);
+    if (c < 0) c = 0;
+    return (int32_t)std::llround(c * kCostScale);
+  };
+  for (int d = 1; d <= 32768; d++) {
+    int s = kDistSymOfDist[d];
+    cm.distCost[d] = entDist(distFreq[s]) + kDistExtra[s] * kCostScale;
   }
   cm.distCost[0] = 0;
   return cm;
@@ -419,6 +635,12 @@ static Parse DpParseRange(const uint8_t* data, const Matches& m, const CostModel
         const int hi = kLenBase[s] + ((1 << kLenExtra[s]) - 1);
         const int l = L < hi ? L : hi;
         if (l <= prevLen) continue;
+        // A match shorter than 3 bytes is not encodable in DEFLATE: near
+        // a block end the clamped L can be 1 or 2, and relaxing it would
+        // record a length-2 "match" that the emitter writes as length 3,
+        // corrupting the stream (found 2026-11-27 on i006 ms-fwd-4).
+        // The literal edge already covers the k+1 step.
+        if (l < 3) continue;
         const int32_t cc = base + model.lenSymBits[s];
         const int j = k + l;
         if (cc < cost[j]) {
@@ -647,16 +869,53 @@ static int ExactTotalBits(const Parse& p, const std::vector<std::pair<int, int>>
 }
 
 // ---- Block splitting ----
+// Block costs from precomputed frequencies (exact: Huffman lengths +
+// dynamic header + data bits, min over dynamic/fixed/stored).
+static int BlockCostsFromFreqs(const Freqs& f, BlockCost* outBc) {
+  BlockCost bc;
+  bc.litLens = HuffmanLengths(f.litFreq, 15);
+  bc.distLens = HuffmanLengths(f.distFreq, 15);
+  bool hasDist = false;
+  for (int i = 0; i < 30; i++) if (f.distFreq[i] > 0) hasDist = true;
+  if (!hasDist) {
+    bc.distLens.assign(30, 0);
+    bc.distLens[0] = 1;
+  }
+  DynHeader header = DynamicHeader(bc.litLens, bc.distLens);
+  int dataBits = bc.litLens[256] + f.extraBits;
+  for (int i = 0; i < 286; i++) if (f.litFreq[i] > 0) dataBits += (int)f.litFreq[i] * bc.litLens[i];
+  for (int i = 0; i < 30; i++) if (f.distFreq[i] > 0) dataBits += (int)f.distFreq[i] * bc.distLens[i];
+  bc.dynamic = 3 + header.bits + dataBits;
+  int fixedBits = kFixedLitLen[256] + f.extraBits;
+  for (int i = 0; i < 286; i++) if (f.litFreq[i] > 0) fixedBits += (int)f.litFreq[i] * kFixedLitLen[i];
+  for (int i = 0; i < 30; i++) if (f.distFreq[i] > 0) fixedBits += (int)f.distFreq[i] * 5;
+  bc.fixed = 3 + fixedBits;
+  bc.stored = StoredBitsFor(f.byteLen);
+  int best = std::min(bc.dynamic, std::min(bc.fixed, bc.stored));
+  if (outBc != nullptr) *outBc = bc;
+  return best;
+}
+
 static std::vector<std::pair<int, int>> SplitBlocks(const Parse& p, int maxDepth, int minSize, int maxBlocks) {
   std::map<std::pair<int, int>, int> cache;
   auto costOf = [&](int s, int e) -> int {
     auto key = std::make_pair(s, e);
     auto it = cache.find(key);
     if (it != cache.end()) return it->second;
-    BlockCost bc = BlockCosts(p, s, e);
-    int v = std::min(bc.dynamic, std::min(bc.fixed, bc.stored));
+    int v = BlockCostsFromFreqs(RangeFreqs(p, s, e), nullptr);
     cache[key] = v;
     return v;
+  };
+  // Exact cost of a split of [s,e) at `mid`, from frequencies.
+  auto splitCostAt = [&](const Freqs& total, const Freqs& left) -> int {
+    Freqs right;
+    right.litFreq.assign(286, 0);
+    right.distFreq.assign(30, 0);
+    for (int i = 0; i < 286; i++) right.litFreq[i] = total.litFreq[i] - left.litFreq[i];
+    for (int i = 0; i < 30; i++) right.distFreq[i] = total.distFreq[i] - left.distFreq[i];
+    right.extraBits = total.extraBits - left.extraBits;
+    right.byteLen = total.byteLen - left.byteLen;
+    return BlockCostsFromFreqs(left, nullptr) + BlockCostsFromFreqs(right, nullptr);
   };
   std::vector<std::pair<int, int>> out;
   std::function<void(int, int, int)> rec = [&](int s, int e, int depth) {
@@ -665,26 +924,73 @@ static std::vector<std::pair<int, int>> SplitBlocks(const Parse& p, int maxDepth
       out.emplace_back(s, e);
       return;
     }
-    int span = e - s;
-    int step = std::max(minSize, span / 16);
+    // Candidate split points on a fine grid (span/64), plus the midpoint.
+    // Frequencies are accumulated incrementally in one pass over [s,e), so
+    // evaluating every candidate costs O(span + #cands * 316) instead of
+    // O(#cands * span) RangeFreqs calls.
+    const int span = e - s;
+    const int step = std::max(minSize, span / 64);
     std::vector<int> cands;
     cands.push_back((s + e) >> 1);
     for (int mid = s + step; mid < e; mid += step) {
+      if (mid - s < minSize || e - mid < minSize) continue;
       if (std::find(cands.begin(), cands.end(), mid) == cands.end()) cands.push_back(mid);
     }
+    std::sort(cands.begin(), cands.end());
+    const Freqs total = RangeFreqs(p, s, e);
+    Freqs left;
+    left.litFreq.assign(286, 0);
+    left.distFreq.assign(30, 0);
     int bestMid = -1;
     int bestBits = whole;
-    for (int mid : cands) {
-      if (mid - s < minSize || e - mid < minSize) continue;
-      int bits = costOf(s, mid) + costOf(mid, e);
-      if (bits < bestBits) {
-        bestBits = bits;
-        bestMid = mid;
+    size_t ci = 0;
+    // Walk symbols once; evaluate each candidate as its mid is reached.
+    for (int i = s; i < e; i++) {
+      while (ci < cands.size() && cands[ci] <= i) {
+        if (cands[ci] - s >= minSize && e - cands[ci] >= minSize) {
+          int bits = splitCostAt(total, left);
+          if (bits < bestBits) {
+            bestBits = bits;
+            bestMid = cands[ci];
+          }
+        }
+        ci++;
       }
+      if (p.lit[i] >= 0) {
+        left.litFreq[p.lit[i]]++;
+        left.byteLen++;
+      } else {
+        left.litFreq[257 + kLenSymOfLen[p.len[i]]]++;
+        left.distFreq[kDistSymOfDist[p.dist[i]]]++;
+        left.extraBits += kLenExtra[kLenSymOfLen[p.len[i]]] + kDistExtra[kDistSymOfDist[p.dist[i]]];
+        left.byteLen += p.len[i];
+      }
+    }
+    while (ci < cands.size()) {
+      if (cands[ci] - s >= minSize && e - cands[ci] >= minSize) {
+        int bits = splitCostAt(total, left);
+        if (bits < bestBits) {
+          bestBits = bits;
+          bestMid = cands[ci];
+        }
+      }
+      ci++;
     }
     if (bestMid < 0) {
       out.emplace_back(s, e);
       return;
+    }
+    // Local refine around the grid best: exact costs at +/- step/4, /8, /16.
+    for (int d : {step / 4, step / 8, step / 16, 1}) {
+      if (d <= 0) continue;
+      for (int mid : {bestMid - d, bestMid + d}) {
+        if (mid - s < minSize || e - mid < minSize) continue;
+        int bits = costOf(s, mid) + costOf(mid, e);
+        if (bits < bestBits) {
+          bestBits = bits;
+          bestMid = mid;
+        }
+      }
     }
     rec(s, bestMid, depth - 1);
     rec(bestMid, e, depth - 1);
@@ -826,31 +1132,84 @@ static void EmitBlock(BitWriter& w, const Parse& p, int s, int e, bool isFinal,
 // ---- Top level: optimal-parsing DEFLATE, full zlib stream ----
 // One cost-model iteration basin: DP parse from `model0`, then refine the
 // model from the parse's frequencies until 2 stalls or `iterations`.
+// With `perturb` on, once the parse cost stalls past iteration 5 the model
+// is rebuilt from the BEST parse's frequencies with 1/3 of the frequencies
+// shuffled (deterministic xorshift seed), and later models mix 1.0*current
+// + 0.5*last. The best parse by exact bits is kept across all passes.
 static Parse IterateParse(const uint8_t* data, size_t n, const Matches& m,
-                          CostModel model0, int iterations) {
+                          CostModel model0, int iterations, bool perturb,
+                          bool entropyModel = false) {
   Parse parse = DpParseRange(data, m, model0, 0, n);
   Parse bestParse = parse;
   int bestBits = ExactParseBits(parse);
+  int lastBits = bestBits;
+  Freqs bestFreqs = RangeFreqs(parse, 0, parse.count);
+  Freqs lastModelFreqs = bestFreqs;
+  uint32_t rs = 0x9E3779B9u;  // fixed seed: deterministic across runs
+  auto nextRand = [&]() -> uint32_t {
+    rs ^= rs << 13;
+    rs ^= rs >> 17;
+    rs ^= rs << 5;
+    return rs;
+  };
+  bool randomized = false;
+  bool pendingPerturbed = false;
+  bool usedPerturbed = false;
+  Freqs perturbedFreqs;
   int stall = 0;
   for (int iter = 1; iter < iterations; iter++) {
-    Freqs f = RangeFreqs(parse, 0, parse.count);
-    CostModel model = CostModelFromLengths(HuffmanLengths(f.litFreq, 15),
-                                           HuffmanLengths(f.distFreq, 15));
+    Freqs f;
+    usedPerturbed = false;
+    if (pendingPerturbed) {
+      f = perturbedFreqs;
+      pendingPerturbed = false;
+      usedPerturbed = true;
+    } else {
+      f = RangeFreqs(parse, 0, parse.count);
+      if (randomized) {
+        for (int i = 0; i < 286; i++) f.litFreq[i] += lastModelFreqs.litFreq[i] / 2;
+        for (int i = 0; i < 30; i++) f.distFreq[i] += lastModelFreqs.distFreq[i] / 2;
+      }
+    }
+    CostModel model = entropyModel
+        ? CostModelFromEntropy(f.litFreq, f.distFreq)
+        : CostModelFromLengths(HuffmanLengths(f.litFreq, 15),
+                               HuffmanLengths(f.distFreq, 15));
+    lastModelFreqs = f;
     parse = DpParseRange(data, m, model, 0, n);
     int b = ExactParseBits(parse);
     if (b < bestBits) {
       bestBits = b;
       bestParse = parse;
       stall = 0;
-    } else if (++stall >= 2) {
+      bestFreqs = RangeFreqs(parse, 0, parse.count);
+    } else if (++stall >= 2 && !perturb) {
       break;
     }
+    if (perturb && iter >= 5 && b == lastBits && !usedPerturbed) {
+      perturbedFreqs = bestFreqs;
+      for (int i = 0; i < 286; i++)
+        if ((nextRand() >> 4) % 3 == 0)
+          perturbedFreqs.litFreq[i] = perturbedFreqs.litFreq[nextRand() % 286];
+      for (int i = 0; i < 30; i++)
+        if ((nextRand() >> 4) % 3 == 0)
+          perturbedFreqs.distFreq[i] = perturbedFreqs.distFreq[nextRand() % 30];
+      perturbedFreqs.litFreq[256] = 1;
+      pendingPerturbed = true;
+      randomized = true;
+    }
+    lastBits = b;
   }
   return bestParse;
 }
 
-static std::vector<uint8_t> DeflateOptimalNative(const uint8_t* data, size_t n, const Opts& opts) {
+// Compute the final parse + block ranges (shared by the emitter and the
+// debug export). Returns false only if the parse is empty.
+static bool ComputeParse(const uint8_t* data, size_t n, const Opts& opts,
+                         Parse& finalParse,
+                         std::vector<std::pair<int, int>>& finalBlocks) {
   InitTables();
+  g_usePackageMerge = opts.packageMerge;
   Matches m = FindMatches(data, n, opts);
   // Dual basin: fixed seed and Laplace seed; keep the minimum-bit parse.
   // The Laplace basin only runs on streams > 1 MB: it never wins on small
@@ -858,17 +1217,17 @@ static std::vector<uint8_t> DeflateOptimalNative(const uint8_t* data, size_t n, 
   // with full block-cost accounting) and its extra DP passes cost ~1-2 s
   // per small image. Large streams are where it wins (i003 -2,878 B,
   // i006 -9,652 B).
-  Parse parseA = IterateParse(data, n, m, FixedCostModel(), opts.iterations);
+  Parse parseA = IterateParse(data, n, m, FixedCostModel(), opts.iterations, opts.perturb, opts.entropyModel);
   Parse parse = parseA;
   if (n > 1000000) {
-    Parse parseB = IterateParse(data, n, m, LaplaceCostModel(data, n), opts.iterations);
+    Parse parseB = IterateParse(data, n, m, LaplaceCostModel(data, n), opts.iterations, opts.perturb, opts.entropyModel);
     if (ExactParseBits(parseB) < ExactParseBits(parseA)) parse = parseB;
   }
   std::vector<std::pair<int, int>> blocks;
   if (opts.splitDepth > 0) blocks = SplitBlocks(parse, opts.splitDepth, opts.minSplit, opts.maxBlocks);
   else blocks.emplace_back(0, parse.count);
-  Parse finalParse = parse;
-  std::vector<std::pair<int, int>> finalBlocks = blocks;
+  finalParse = parse;
+  finalBlocks = blocks;
   if (opts.reparse && blocks.size() > 1) {
     Parse rep;
     std::vector<std::pair<int, int>> ranges;
@@ -878,6 +1237,13 @@ static std::vector<uint8_t> DeflateOptimalNative(const uint8_t* data, size_t n, 
       finalBlocks = ranges;
     }
   }
+  return finalParse.count > 0;
+}
+
+static std::vector<uint8_t> DeflateOptimalNative(const uint8_t* data, size_t n, const Opts& opts) {
+  Parse finalParse;
+  std::vector<std::pair<int, int>> finalBlocks;
+  if (!ComputeParse(data, n, opts, finalParse, finalBlocks)) return {};
   // Emit (Adler-32 appended here, over the full input).
   BitWriter w;
   uint8_t hdr[2] = {0x78, 0xda};
@@ -954,6 +1320,10 @@ napi_value DeflateOptimal(napi_env env, napi_callback_info info) {  size_t argc 
       o.hashBits = GetOptInt(env, args[1], "hashBits", o.hashBits);
       o.reparse = GetOptBool(env, args[1], "reparse", o.reparse);
       o.maxBlocks = GetOptInt(env, args[1], "maxBlocks", o.maxBlocks);
+      o.packageMerge = GetOptBool(env, args[1], "packageMerge", o.packageMerge);
+      o.perturb = GetOptBool(env, args[1], "perturb", o.perturb);
+      o.entropyModel = GetOptBool(env, args[1], "entropyModel", o.entropyModel);
+      o.head2 = GetOptBool(env, args[1], "head2", o.head2);
     }
   }
   std::vector<uint8_t> out = DeflateOptimalNative((const uint8_t*)data, length, o);
@@ -966,6 +1336,76 @@ napi_value DeflateOptimal(napi_env env, napi_callback_info info) {  size_t argc 
   void* bufData = nullptr;
   if (napi_create_buffer_copy(env, out.size(), out.data(), &bufData, &buf) != napi_ok) return nullptr;
   return buf;
+}
+
+// Debug export: same parse the emitter uses, as { lit, len, dist, blocks }.
+// lit is Int16Array (-1 = match), len/dist Uint16Array, blocks is an array
+// of [start, end) symbol-index pairs. Used to validate a parse in JS.
+napi_value DebugParse(napi_env env, napi_callback_info info) {
+  size_t argc = 2;
+  napi_value args[2];
+  if (napi_get_cb_info(env, info, &argc, args, nullptr, nullptr) != napi_ok) return nullptr;
+  if (argc < 1) return nullptr;
+  napi_typedarray_type type;
+  size_t length = 0;
+  void* data = nullptr;
+  napi_value arraybuffer;
+  size_t byteOffset = 0;
+  if (napi_get_typedarray_info(env, args[0], &type, &length, &data, &arraybuffer, &byteOffset) != napi_ok) return nullptr;
+  if (type != napi_uint8_array || data == nullptr) return nullptr;
+  Opts o;
+  if (argc >= 2) {
+    napi_valuetype t;
+    if (napi_typeof(env, args[1], &t) == napi_ok && t == napi_object) {
+      o.maxChain = GetOptInt(env, args[1], "maxChain", o.maxChain);
+      o.goodLen = GetOptInt(env, args[1], "goodLen", o.goodLen);
+      o.iterations = GetOptInt(env, args[1], "iterations", o.iterations);
+      o.splitDepth = GetOptInt(env, args[1], "splitDepth", o.splitDepth);
+      o.minSplit = GetOptInt(env, args[1], "minSplit", o.minSplit);
+      o.hashBytes = GetOptInt(env, args[1], "hashBytes", o.hashBytes);
+      o.breakLen = GetOptInt(env, args[1], "breakLen", o.breakLen);
+      o.hashBits = GetOptInt(env, args[1], "hashBits", o.hashBits);
+      o.reparse = GetOptBool(env, args[1], "reparse", o.reparse);
+      o.maxBlocks = GetOptInt(env, args[1], "maxBlocks", o.maxBlocks);
+      o.packageMerge = GetOptBool(env, args[1], "packageMerge", o.packageMerge);
+      o.perturb = GetOptBool(env, args[1], "perturb", o.perturb);
+      o.entropyModel = GetOptBool(env, args[1], "entropyModel", o.entropyModel);
+      o.head2 = GetOptBool(env, args[1], "head2", o.head2);
+    }
+  }
+  Parse p;
+  std::vector<std::pair<int, int>> blocks;
+  if (!ComputeParse((const uint8_t*)data, length, o, p, blocks)) return nullptr;
+  napi_value obj, litArr, lenArr, distArr, blocksArr;
+  napi_value litBuf, lenBuf, distBuf;
+  void* litData = nullptr;
+  void* lenData = nullptr;
+  void* distData = nullptr;
+  if (napi_create_arraybuffer(env, p.lit.size() * sizeof(int16_t), &litData, &litBuf) != napi_ok) return nullptr;
+  std::memcpy(litData, p.lit.data(), p.lit.size() * sizeof(int16_t));
+  if (napi_create_typedarray(env, napi_int16_array, p.lit.size(), litBuf, 0, &litArr) != napi_ok) return nullptr;
+  if (napi_create_arraybuffer(env, p.len.size() * sizeof(uint16_t), &lenData, &lenBuf) != napi_ok) return nullptr;
+  std::memcpy(lenData, p.len.data(), p.len.size() * sizeof(uint16_t));
+  if (napi_create_typedarray(env, napi_uint16_array, p.len.size(), lenBuf, 0, &lenArr) != napi_ok) return nullptr;
+  if (napi_create_arraybuffer(env, p.dist.size() * sizeof(uint16_t), &distData, &distBuf) != napi_ok) return nullptr;
+  std::memcpy(distData, p.dist.data(), p.dist.size() * sizeof(uint16_t));
+  if (napi_create_typedarray(env, napi_uint16_array, p.dist.size(), distBuf, 0, &distArr) != napi_ok) return nullptr;
+  if (napi_create_array_with_length(env, blocks.size(), &blocksArr) != napi_ok) return nullptr;
+  for (size_t i = 0; i < blocks.size(); i++) {
+    napi_value pair, s, e;
+    if (napi_create_array_with_length(env, 2, &pair) != napi_ok) return nullptr;
+    if (napi_create_int32(env, blocks[i].first, &s) != napi_ok) return nullptr;
+    if (napi_create_int32(env, blocks[i].second, &e) != napi_ok) return nullptr;
+    if (napi_set_element(env, pair, 0, s) != napi_ok) return nullptr;
+    if (napi_set_element(env, pair, 1, e) != napi_ok) return nullptr;
+    if (napi_set_element(env, blocksArr, (uint32_t)i, pair) != napi_ok) return nullptr;
+  }
+  if (napi_create_object(env, &obj) != napi_ok) return nullptr;
+  if (napi_set_named_property(env, obj, "lit", litArr) != napi_ok) return nullptr;
+  if (napi_set_named_property(env, obj, "len", lenArr) != napi_ok) return nullptr;
+  if (napi_set_named_property(env, obj, "dist", distArr) != napi_ok) return nullptr;
+  if (napi_set_named_property(env, obj, "blocks", blocksArr) != napi_ok) return nullptr;
+  return obj;
 }
 
 // Fast greedy LZ77 + fixed-Huffman bit-cost estimate of a filtered stream
@@ -1030,6 +1470,39 @@ napi_value FilterCandidates(napi_env env, napi_callback_info info) {
 
 } // namespace
 
+// Band refiner (F3) for an image's raw samples. Args: samples Buffer,
+// width, height, bpp, initFilters Buffer (one filter byte per row).
+// Returns the refined filtered stream as a Buffer.
+napi_value BandRefine(napi_env env, napi_callback_info info) {
+  size_t argc = 5;
+  napi_value args[5];
+  if (napi_get_cb_info(env, info, &argc, args, nullptr, nullptr) != napi_ok) return nullptr;
+  if (argc < 5) return nullptr;
+  napi_typedarray_type type;
+  size_t length = 0, flen = 0;
+  void* data = nullptr;
+  void* fdata = nullptr;
+  napi_value arraybuffer;
+  size_t byteOffset = 0;
+  if (napi_get_typedarray_info(env, args[0], &type, &length, &data, &arraybuffer, &byteOffset) != napi_ok) return nullptr;
+  if (type != napi_uint8_array || data == nullptr) return nullptr;
+  int32_t width = 0, height = 0, bpp = 0;
+  if (napi_get_value_int32(env, args[1], &width) != napi_ok) return nullptr;
+  if (napi_get_value_int32(env, args[2], &height) != napi_ok) return nullptr;
+  if (napi_get_value_int32(env, args[3], &bpp) != napi_ok) return nullptr;
+  if (width <= 0 || height <= 0 || bpp <= 0) return nullptr;
+  if (length < (size_t)width * (size_t)height * (size_t)bpp) return nullptr;
+  if (napi_get_typedarray_info(env, args[4], &type, &flen, &fdata, &arraybuffer, &byteOffset) != napi_ok) return nullptr;
+  if (type != napi_uint8_array || fdata == nullptr) return nullptr;
+  if (flen < (size_t)height) return nullptr;
+  std::vector<uint8_t> stream = ::BandRefine((const uint8_t*)data, width, height, bpp,
+                                             (const uint8_t*)fdata, flen);
+  napi_value buf;
+  void* bufData = nullptr;
+  if (napi_create_buffer_copy(env, stream.size(), stream.data(), &bufData, &buf) != napi_ok) return nullptr;
+  return buf;
+}
+
 NAPI_MODULE_INIT() {
   napi_value fn;
   if (napi_create_function(env, "deflateOptimal", NAPI_AUTO_LENGTH, DeflateOptimal, nullptr, &fn) != napi_ok) return nullptr;
@@ -1040,5 +1513,11 @@ NAPI_MODULE_INIT() {
   napi_value fn3;
   if (napi_create_function(env, "filterCandidates", NAPI_AUTO_LENGTH, FilterCandidates, nullptr, &fn3) != napi_ok) return nullptr;
   if (napi_set_named_property(env, exports, "filterCandidates", fn3) != napi_ok) return nullptr;
+  napi_value fn4;
+  if (napi_create_function(env, "bandRefine", NAPI_AUTO_LENGTH, BandRefine, nullptr, &fn4) != napi_ok) return nullptr;
+  if (napi_set_named_property(env, exports, "bandRefine", fn4) != napi_ok) return nullptr;
+  napi_value fn5;
+  if (napi_create_function(env, "debugParse", NAPI_AUTO_LENGTH, DebugParse, nullptr, &fn5) != napi_ok) return nullptr;
+  if (napi_set_named_property(env, exports, "debugParse", fn5) != napi_ok) return nullptr;
   return exports;
 }
