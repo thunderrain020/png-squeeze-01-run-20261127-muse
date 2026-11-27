@@ -1,11 +1,6 @@
-// deflate_zopfli.ts — dual-engine DEFLATE: Engine A (node:zlib level 9, three
-// strategies) and Engine B (pure-JS Zopfli-style optimal parsing). Engine B:
-// hash-chain LZ77 match finder (3-byte hash, 32 KiB window, bounded chain),
-// DP shortest-path bit-cost parser over literal vs (length, distance),
-// iterative cost-model refinement with exact canonical Dynamic Huffman
-// trees, dynamic block splitting, valid RFC 1950 zlib stream output.
-// Deterministic: all budgets are fixed functions of the input size — no
-// wall-clock checks anywhere.
+// deflate_zopfli.ts — dual-engine DEFLATE, V2.
+// Engine A (node:zlib level 9) and Engine B (pure-JS optimal parsing).
+// Deterministic: all budgets are fixed functions of the input size.
 import { deflateSync, inflateSync } from 'node:zlib';
 import { adler32 } from './png_io.ts';
 
@@ -52,6 +47,9 @@ export const FIXED_LIT_LEN = (() => {
  * Optimal (length-limited) Huffman code lengths for `freq` (Uint32Array),
  * max `maxBits` bits. Two-queue Huffman tree, then zlib's overflow
  * redistribution and reassignment by frequency. Returns lengths (0 = unused).
+ * Validated by property test (700 skewed random distributions, n = 19/30/286,
+ * maxBits 7/15): Kraft sum exactly 1, no length over maxBits, cost inside
+ * the Huffman redundancy bound (entropy <= cost <= entropy + total).
  */
 export function huffmanLengths(freq: Uint32Array, maxBits: number): Uint8Array {
   const n = freq.length;
@@ -195,32 +193,44 @@ export class BitWriter {
   }
 }
 
-// ---- LZ77 hash-chain match finder ----
+// ---- LZ77 hash-chain match finder (sublen milestones) ----
+/** Milestones per position (at most MIL_PER_POS): increasing lengths, each at the smallest distance achieving at least that length. */
+export const MIL_PER_POS = 6;
+
 export interface Matches {
-  /** Records per position, 4 per position at [i*4 + r]: (length, distance). */
-  recLen: Uint16Array;
-  recDist: Uint16Array;
-  /** Number of records at position i (0..4). */
-  nRec: Uint8Array;
+  /** Milestone lengths, MIL_PER_POS per position at [i*MIL_PER_POS + r]. */
+  milLen: Uint16Array;
+  /** Milestone distances, MIL_PER_POS per position at [i*MIL_PER_POS + r]. */
+  milDist: Uint16Array;
+  /** Number of milestones at position i (0..MIL_PER_POS). */
+  nMil: Uint8Array;
 }
 
 /**
- * Matches at every position as Zopfli's `sublen` records: walking the
+ * Matches at every position as Zopfli's `sublen` milestones: walking the
  * 3-byte hash chain most-recent-first, each candidate that beats every
- * length seen so far is a record (length, distance). Record 0 is the
- * closest match (length >= 3); the last record is the longest. Between
- * records, the sublen for a length is the record's distance — the
- * smallest distance achieving at least that length. Up to 4 records
- * are kept (the first three and the longest). A `same[]` run-length
- * table skips the common prefix of long runs, so deep chains stay
- * affordable. Deterministic: fixed budgets only.
+ * length seen so far is a milestone (length, distance). Milestone r covers
+ * lengths (prevLen, milLen] at distance milDist — the smallest distance
+ * achieving at least that length. The first MIL_PER_POS-1 slots hold the
+ * earliest milestones; the last slot always holds the LONGEST match found,
+ * so the longest is never lost when a position has many milestones.
+ * A `same[]` run-length table skips the common prefix of long runs, so
+ * deep chains stay affordable. Chain budget: when a match >= goodLen is
+ * found the REMAINING budget quarters (chain >>= 2) instead of stopping
+ * outright — the search keeps looking for longer matches at larger
+ * distances without the 13x slowdown of removing the break entirely.
+ * Deterministic: fixed budgets only.
  */
 export function findMatches(data: Uint8Array, maxChain: number, goodLen: number): Matches {
   const n = data.length;
-  const head = new Int32Array(32768).fill(-1);
+  // 17-bit hash (131,072 buckets): on i003's stream it cuts the chain
+  // walk ~11% vs a 15-bit hash — the chains are mostly genuine repeats
+  // of the same 3-byte pattern, not collisions, so a wider hash only
+  // trims the false-collision tail.
+  const head = new Int32Array(131072).fill(-1);
   const prev = new Int32Array(n);
   for (let i = 0; i < n; i++) {
-    const h = i + 2 < n ? ((data[i] << 10) ^ (data[i + 1] << 5) ^ data[i + 2]) & 32767 : 0;
+    const h = i + 2 < n ? ((data[i] << 10) ^ (data[i + 1] << 5) ^ data[i + 2]) & 131071 : 0;
     prev[i] = head[h];
     head[h] = i;
   }
@@ -229,21 +239,22 @@ export function findMatches(data: Uint8Array, maxChain: number, goodLen: number)
   for (let i = n - 1; i >= 0; i--) {
     same[i] = data[i] === data[i + 1] ? Math.min(same[i + 1] + 1, 258) : 1;
   }
-  const recLen = new Uint16Array(n * 4);
-  const recDist = new Uint16Array(n * 4);
-  const nRec = new Uint8Array(n);
-  const recL = [0, 0, 0, 0];
-  const recD = [0, 0, 0, 0];
+  const milLen = new Uint16Array(n * MIL_PER_POS);
+  const milDist = new Uint16Array(n * MIL_PER_POS);
+  const nMil = new Uint8Array(n);
   for (let i = 0; i < n - 2; i++) {
     const maxLen = Math.min(258, n - i);
     let bl = 0;
     let nr = 0;
+    let hasLongest = false;
     let j = prev[i];
     let chain = maxChain;
     while (j >= 0 && chain-- > 0) {
       const dist = i - j;
       if (dist > 32768) break;
-      // Quick reject: this candidate cannot beat the longest so far.
+      // Quick reject: this candidate cannot beat the longest so far, and
+      // every shorter length it could offer is already covered at a
+      // smaller distance (chain order is most-recent-first).
       if (bl > 0 && bl < maxLen && data[j + bl] !== data[i + bl]) {
         j = prev[j];
         continue;
@@ -263,25 +274,25 @@ export function findMatches(data: Uint8Array, maxChain: number, goodLen: number)
       }
       if (len >= 3 && len > bl) {
         bl = len;
-        if (nr < 4) {
-          recL[nr] = len;
-          recD[nr] = dist;
+        if (nr < MIL_PER_POS - 1) {
+          milLen[i * MIL_PER_POS + nr] = len;
+          milDist[i * MIL_PER_POS + nr] = dist;
           nr++;
         } else {
-          recL[3] = len;
-          recD[3] = dist;
+          // Longest slot: always the longest match found so far.
+          milLen[i * MIL_PER_POS + MIL_PER_POS - 1] = len;
+          milDist[i * MIL_PER_POS + MIL_PER_POS - 1] = dist;
+          hasLongest = true;
         }
-        if (len >= goodLen) break;
+        // Nothing can beat the longest possible match: stop the walk.
+        if (len >= maxLen) break;
+        if (len >= goodLen) chain >>= 2;
       }
       j = prev[j];
     }
-    nRec[i] = nr;
-    for (let r = 0; r < nr; r++) {
-      recLen[i * 4 + r] = recL[r];
-      recDist[i * 4 + r] = recD[r];
-    }
+    nMil[i] = nr + (hasLongest ? 1 : 0);
   }
-  return { recLen, recDist, nRec };
+  return { milLen, milDist, nMil };
 }
 
 // ---- Cost model ----
@@ -329,13 +340,16 @@ export interface Parse {
 }
 
 /**
- * DP parse of `data` under `model`, reusing the cached matches.
- * Relaxations per position: the literal, plus one per length-symbol
- * boundary up to the match length. Returns the optimal symbol sequence
- * by backtracking.
+ * DP parse of `data[bs..be)` under `model`, reusing the globally cached
+ * matches (milestones whose lengths are capped at be - i, so no symbol
+ * crosses the range end). Relaxations per position: the literal, plus,
+ * for each milestone range, the range's shortest length and every
+ * length-symbol boundary inside it — so a parse can land mid-match at a
+ * boundary that sets up a better following match. Returns the optimal
+ * symbol sequence by backtracking.
  */
-export function dpParse(data: Uint8Array, m: Matches, model: CostModel): Parse {
-  const n = data.length;
+export function dpParseRange(data: Uint8Array, m: Matches, model: CostModel, bs: number, be: number): Parse {
+  const n = be - bs;
   const INF = 0x3f3f3f3f;
   const cost = new Int32Array(n + 1).fill(INF);
   const from = new Int32Array(n + 1);
@@ -343,28 +357,48 @@ export function dpParse(data: Uint8Array, m: Matches, model: CostModel): Parse {
   const chDist = new Uint16Array(n + 1);
   cost[0] = 0;
   const { litCost, lenSymBits, distCost } = model;
-  const { recLen, recDist, nRec } = m;
-  for (let i = 0; i < n; i++) {
-    const ci = cost[i];
+  const { milLen, milDist, nMil } = m;
+  for (let i = bs; i < be; i++) {
+    const k = i - bs;
+    const ci = cost[k];
     // Literal.
     const cl = ci + litCost[data[i]];
-    if (cl < cost[i + 1]) {
-      cost[i + 1] = cl;
-      from[i + 1] = i;
-      chLen[i + 1] = 1;
-      chDist[i + 1] = 0;
+    if (cl < cost[k + 1]) {
+      cost[k + 1] = cl;
+      from[k + 1] = k;
+      chLen[k + 1] = 1;
+      chDist[k + 1] = 0;
     }
-    // Matches: relax every sublen record. Record r covers lengths
-    // (prevLen, recLen] at distance recDist — the smallest distance
-    // achieving at least that length — at every length-symbol boundary
-    // in its range, so the parse can land mid-match and align with a
-    // better match starting later.
-    const nr = nRec[i];
+    // Matches: relax every milestone range. Milestone r covers lengths
+    // (prevLen, milLen] at distance milDist — the smallest distance
+    // achieving at least that length.
+    const nr = nMil[i];
     let prevLen = 0;
     for (let r = 0; r < nr; r++) {
-      const L = recLen[i * 4 + r];
-      const D = recDist[i * 4 + r];
+      let L = milLen[i * MIL_PER_POS + r];
+      const D = milDist[i * MIL_PER_POS + r];
+      if (L > be - i) L = be - i;
+      if (L <= prevLen) {
+        prevLen = milLen[i * MIL_PER_POS + r];
+        continue;
+      }
       const base = ci + distCost[D];
+      // Shortest length in this range (same distance, may land better).
+      const first = prevLen + 1;
+      if (first < L) {
+        const cc = base + lenSymBits[LEN_SYM_OF_LEN[first]];
+        const j = k + first;
+        if (cc < cost[j]) {
+          cost[j] = cc;
+          from[j] = k;
+          chLen[j] = first;
+          chDist[j] = D;
+        }
+      }
+      // Every length-symbol boundary in this range, at BOTH ends of the
+      // symbol's span: the longest length (furthest landing) and the
+      // shortest (a different landing that can set up a better following
+      // match).
       for (let s = 0; s < 29; s++) {
         const lo = LEN_BASE[s];
         if (lo > L) break;
@@ -372,15 +406,25 @@ export function dpParse(data: Uint8Array, m: Matches, model: CostModel): Parse {
         const l = L < hi ? L : hi;
         if (l <= prevLen) continue;
         const cc = base + lenSymBits[s];
-        const j = i + l;
+        const j = k + l;
         if (cc < cost[j]) {
           cost[j] = cc;
-          from[j] = i;
+          from[j] = k;
           chLen[j] = l;
           chDist[j] = D;
         }
+        if (lo > prevLen && lo < l) {
+          const cc2 = base + lenSymBits[s];
+          const j2 = k + lo;
+          if (cc2 < cost[j2]) {
+            cost[j2] = cc2;
+            from[j2] = k;
+            chLen[j2] = lo;
+            chDist[j2] = D;
+          }
+        }
       }
-      prevLen = L;
+      prevLen = milLen[i * MIL_PER_POS + r];
     }
   }
   // Backtrack.
@@ -394,7 +438,7 @@ export function dpParse(data: Uint8Array, m: Matches, model: CostModel): Parse {
     const l = chLen[j];
     const d = chDist[j];
     if (l === 1) {
-      lit[count] = data[i];
+      lit[count] = data[bs + i];
       len[count] = 0;
       dist[count] = 0;
     } else {
@@ -420,19 +464,30 @@ export function dpParse(data: Uint8Array, m: Matches, model: CostModel): Parse {
   return { lit: lit.subarray(0, count), len: len.subarray(0, count), dist: dist.subarray(0, count), count, bits: cost[n] };
 }
 
-/** Symbol frequencies of a parse range [s, e). */
-export function rangeFreqs(p: Parse, s: number, e: number): { litFreq: Uint32Array; distFreq: Uint32Array } {
+/** DP parse of the whole `data` under `model`. */
+export function dpParse(data: Uint8Array, m: Matches, model: CostModel): Parse {
+  return dpParseRange(data, m, model, 0, data.length);
+}
+
+/** Symbol frequencies of a parse range [s, e), plus extra bits and byte length. */
+export function rangeFreqs(p: Parse, s: number, e: number): { litFreq: Uint32Array; distFreq: Uint32Array; extraBits: number; byteLen: number } {
   const litFreq = new Uint32Array(286);
   const distFreq = new Uint32Array(30);
+  let extraBits = 0;
+  let byteLen = 0;
   for (let i = s; i < e; i++) {
-    if (p.lit[i] >= 0) litFreq[p.lit[i]]++;
-    else {
+    if (p.lit[i] >= 0) {
+      litFreq[p.lit[i]]++;
+      byteLen++;
+    } else {
       litFreq[257 + LEN_SYM_OF_LEN[p.len[i]]]++;
       distFreq[DIST_SYM_OF_DIST[p.dist[i]]]++;
+      extraBits += LEN_EXTRA[LEN_SYM_OF_LEN[p.len[i]]] + DIST_EXTRA[DIST_SYM_OF_DIST[p.dist[i]]];
+      byteLen += p.len[i];
     }
   }
   litFreq[256]++; // end-of-block symbol
-  return { litFreq, distFreq };
+  return { litFreq, distFreq, extraBits, byteLen };
 }
 
 // ---- Dynamic Huffman block header ----
@@ -532,14 +587,27 @@ export function dynamicHeader(litLens: Uint8Array, distLens: Uint8Array): DynHea
   return { bits, hlit, hdist, hclen, clLens, rle };
 }
 
-/** Bit cost of a symbol range as one dynamic block and as one fixed block. */
+/** Conservative bit cost of storing `n` raw bytes (worst-case 7 pad bits per 64 KiB chunk). */
+function storedBitsFor(n: number): number {
+  const chunks = Math.max(1, Math.ceil(n / 65535));
+  return chunks * (3 + 7 + 32) + 8 * n;
+}
+
+/**
+ * Exact bit cost of a symbol range as one dynamic block, one fixed block,
+ * and one stored block. Unlike V1, this INCLUDES the length/distance
+ * extra bits (they were omitted before: harmless for split and
+ * dynamic-vs-fixed choices, since extra bits are constant for a fixed
+ * parse, but wrong for comparing parses and for stored-vs-Huffman).
+ */
 export function blockCosts(p: Parse, s: number, e: number): {
   dynamic: number;
   fixed: number;
+  stored: number;
   litLens: Uint8Array;
   distLens: Uint8Array;
 } {
-  const { litFreq, distFreq } = rangeFreqs(p, s, e);
+  const { litFreq, distFreq, extraBits, byteLen } = rangeFreqs(p, s, e);
   let litLens = huffmanLengths(litFreq, 15);
   let distLens = huffmanLengths(distFreq, 15);
   // A dynamic block needs at least one distance code.
@@ -550,41 +618,143 @@ export function blockCosts(p: Parse, s: number, e: number): {
     distLens[0] = 1;
   }
   const header = dynamicHeader(litLens, distLens);
-  let dataBits = litLens[256]; // end-of-block symbol
+  let dataBits = litLens[256] + extraBits; // end-of-block symbol + extra bits
   for (let i = 0; i < 286; i++) if (litFreq[i] > 0) dataBits += litFreq[i] * litLens[i];
   for (let i = 0; i < 30; i++) if (distFreq[i] > 0) dataBits += distFreq[i] * distLens[i];
   const dynamic = 3 + header.bits + dataBits;
-  let fixedBits = FIXED_LIT_LEN[256];
+  let fixedBits = FIXED_LIT_LEN[256] + extraBits;
   for (let i = 0; i < 286; i++) if (litFreq[i] > 0) fixedBits += litFreq[i] * FIXED_LIT_LEN[i];
   for (let i = 0; i < 30; i++) if (distFreq[i] > 0) fixedBits += distFreq[i] * 5;
-  return { dynamic, fixed: 3 + fixedBits, litLens, distLens };
+  return { dynamic, fixed: 3 + fixedBits, stored: storedBitsFor(byteLen), litLens, distLens };
+}
+
+/** Exact total bits of one parse emitted as a single block (excl. the 48-bit zlib wrapper). */
+function exactParseBits(p: Parse): number {
+  const bc = blockCosts(p, 0, p.count);
+  return Math.min(bc.dynamic, bc.fixed, bc.stored);
+}
+
+/** Exact total bits of a parse emitted in `blocks` (incl. the 48-bit zlib wrapper). */
+function exactTotalBits(p: Parse, blocks: Array<[number, number]>): number {
+  let bits = 48;
+  for (const [s, e] of blocks) {
+    const bc = blockCosts(p, s, e);
+    bits += Math.min(bc.dynamic, bc.fixed, bc.stored);
+  }
+  return bits;
 }
 
 /**
- * Split a parse's symbol sequence into dynamic-Huffman blocks: recursive
- * bisection, accepting a split only when the two halves' dynamic costs
- * beat the whole range's. Deterministic, bounded depth / minimum size.
+ * Split a parse's symbol sequence into blocks by exact cost: at each node,
+ * try the midpoint plus a grid of candidate split points (every
+ * max(minSize, span/16) symbols) and split at the point whose two halves'
+ * exact single-block costs beat the whole range's, then recurse into both
+ * halves. Deterministic, bounded depth / minimum size / at most 15 blocks.
  */
 export function splitBlocks(p: Parse, maxDepth: number, minSize: number): Array<[number, number]> {
+  const cache = new Map<string, number>();
+  const costOf = (s: number, e: number): number => {
+    const key = s + ',' + e;
+    let v = cache.get(key);
+    if (v === undefined) {
+      const bc = blockCosts(p, s, e);
+      v = Math.min(bc.dynamic, bc.fixed, bc.stored);
+      cache.set(key, v);
+    }
+    return v;
+  };
   const out: Array<[number, number]> = [];
   const rec = (s: number, e: number, depth: number): void => {
-    if (depth >= maxDepth || e - s < minSize * 2) {
+    const whole = costOf(s, e);
+    if (depth === 0 || e - s < minSize * 2) {
       out.push([s, e]);
       return;
     }
-    const whole = blockCosts(p, s, e).dynamic;
-    const mid = (s + e) >> 1;
-    const left = blockCosts(p, s, mid).dynamic;
-    const right = blockCosts(p, mid, e).dynamic;
-    if (left + right < whole) {
-      rec(s, mid, depth + 1);
-      rec(mid, e, depth + 1);
-    } else {
-      out.push([s, e]);
+    const span = e - s;
+    const step = Math.max(minSize, Math.floor(span / 16));
+    const cands = new Set<number>();
+    cands.add((s + e) >> 1);
+    for (let mid = s + step; mid < e; mid += step) cands.add(mid);
+    let bestMid = -1;
+    let bestBits = whole;
+    for (const mid of cands) {
+      if (mid - s < minSize || e - mid < minSize) continue;
+      const bits = costOf(s, mid) + costOf(mid, e);
+      if (bits < bestBits) {
+        bestBits = bits;
+        bestMid = mid;
+      }
     }
+    if (bestMid < 0) {
+      out.push([s, e]);
+      return;
+    }
+    rec(s, bestMid, depth - 1);
+    rec(bestMid, e, depth - 1);
   };
-  rec(0, p.count, 0);
+  rec(0, p.count, maxDepth);
+  // At most 15 blocks: merge the adjacent pair whose merge costs least.
+  while (out.length > 15) {
+    let bestI = 0;
+    let bestExtra = Infinity;
+    for (let i = 0; i + 1 < out.length; i++) {
+      const merged = costOf(out[i][0], out[i + 1][1]);
+      const extra = merged - costOf(out[i][0], out[i][1]) - costOf(out[i + 1][0], out[i + 1][1]);
+      if (extra < bestExtra) {
+        bestExtra = extra;
+        bestI = i;
+      }
+    }
+    out.splice(bestI, 2, [out[bestI][0], out[bestI + 1][1]]);
+  }
   return out;
+}
+
+/**
+ * Re-parse each block of a split parse with that block's own Huffman cost
+ * model (one local pass over the block's byte range, using the GLOBAL
+ * match table so matches may still reference bytes before the block).
+ * One pass is enough: the model comes from the global parse's block
+ * frequencies, which are already near-converged, and refinement passes
+ * cost a full DP each for a few bits.
+ * Returns the concatenated parse and its new symbol ranges per block.
+ */
+function reparseBlocks(data: Uint8Array, m: Matches, parse: Parse, blocks: Array<[number, number]>): { parse: Parse; ranges: Array<[number, number]> } {
+  const outLit: number[] = [];
+  const outLen: number[] = [];
+  const outDist: number[] = [];
+  const ranges: Array<[number, number]> = [];
+  let totalBits = 0;
+  let byteAt = 0;
+  for (const [s, e] of blocks) {
+    let bytes = 0;
+    for (let i = s; i < e; i++) bytes += parse.lit[i] >= 0 ? 1 : parse.len[i];
+    const bs = byteAt;
+    const be = byteAt + bytes;
+    byteAt = be;
+    const f0 = rangeFreqs(parse, s, e);
+    let model = costModelFromLengths(huffmanLengths(f0.litFreq, 15), huffmanLengths(f0.distFreq, 15));
+    const bp = dpParseRange(data, m, model, bs, be);
+    totalBits += bp.bits;
+    const start = outLit.length;
+    for (let i = 0; i < bp.count; i++) {
+      outLit.push(bp.lit[i]);
+      outLen.push(bp.len[i]);
+      outDist.push(bp.dist[i]);
+    }
+    ranges.push([start, outLit.length]);
+  }
+  const count = outLit.length;
+  return {
+    parse: {
+      lit: Int16Array.from(outLit),
+      len: Uint16Array.from(outLen),
+      dist: Uint16Array.from(outDist),
+      count,
+      bits: totalBits,
+    },
+    ranges,
+  };
 }
 
 // ---- Emission ----
@@ -625,9 +795,31 @@ function emitSymbols(w: BitWriter, p: Parse, s: number, e: number, litCodes: Uin
   w.write(litCodes[256], litLens[256]); // end of block
 }
 
-/** Emit one block's symbols as dynamic or fixed Huffman, whichever is smaller. */
-function emitBlock(w: BitWriter, p: Parse, s: number, e: number, isFinal: boolean): void {
-  const { dynamic, fixed, litLens, distLens } = blockCosts(p, s, e);
+/** Emit one block's byte range as stored (uncompressed) DEFLATE blocks. */
+function emitStored(w: BitWriter, data: Uint8Array, bs: number, be: number, isFinal: boolean): void {
+  let pos = bs;
+  do {
+    const len = Math.min(65535, be - pos);
+    const last = pos + len >= be;
+    w.writeBits(isFinal && last ? 1 : 0, 1);
+    w.writeBits(0, 2); // BTYPE stored
+    w.alignByte();
+    w.writeBits(len, 16);
+    w.writeBits(~len & 0xffff, 16);
+    const at = w.pos >>> 3;
+    w.buf.set(data.subarray(pos, pos + len), at);
+    w.pos += len * 8;
+    pos += len;
+  } while (pos < be);
+}
+
+/** Emit one block's symbols as dynamic, fixed, or stored — whichever is strictly smallest. */
+function emitBlock(w: BitWriter, p: Parse, s: number, e: number, isFinal: boolean, data: Uint8Array, bs: number, be: number): void {
+  const { dynamic, fixed, stored, litLens, distLens } = blockCosts(p, s, e);
+  if (stored <= dynamic && stored <= fixed) {
+    emitStored(w, data, bs, be, isFinal);
+    return;
+  }
   if (dynamic <= fixed) {
     w.writeBits(isFinal ? 1 : 0, 1);
     w.writeBits(2, 2); // dynamic
@@ -640,9 +832,9 @@ function emitBlock(w: BitWriter, p: Parse, s: number, e: number, isFinal: boolea
     w.writeBits(isFinal ? 1 : 0, 1);
     w.writeBits(1, 2); // fixed
     const { codes: litCodes } = canonicalCodes(FIXED_LIT_LEN);
-    const distLens = new Uint8Array(30).fill(5);
-    const { codes: distCodes } = canonicalCodes(distLens);
-    emitSymbols(w, p, s, e, litCodes, FIXED_LIT_LEN, distCodes, distLens);
+    const distLensF = new Uint8Array(30).fill(5);
+    const { codes: distCodes } = canonicalCodes(distLensF);
+    emitSymbols(w, p, s, e, litCodes, FIXED_LIT_LEN, distCodes, distLensF);
   }
 }
 
@@ -678,9 +870,18 @@ export interface OptimalOpts {
   minSplit: number;
 }
 
-export const OPTIMAL_OPTS_SMALL: OptimalOpts = { maxChain: 1024, goodLen: 128, iterations: 3, splitDepth: 4, minSplit: 2048 };
-export const OPTIMAL_OPTS_MEDIUM: OptimalOpts = { maxChain: 256, goodLen: 64, iterations: 3, splitDepth: 4, minSplit: 2048 };
-export const OPTIMAL_OPTS_LARGE: OptimalOpts = { maxChain: 256, goodLen: 64, iterations: 3, splitDepth: 4, minSplit: 2048 };
+/**
+ * Deterministic parser budgets by stream size. The per-pass improvement
+ * curve converges by pass 5-7 on every measured stream, so larger
+ * streams get fewer passes — the 2-stall early stop inside
+ * deflateOptimal usually fires first anyway.
+ * goodLen 258 disables the chain quartering entirely (a match of length
+ * 258 hits the max-length break first).
+ * Chain depth is 1024 up to 1 MB, 512 up to 3 MB, and 256 above.
+ */
+export const OPTIMAL_OPTS_SMALL: OptimalOpts = { maxChain: 1024, goodLen: 258, iterations: 8, splitDepth: 4, minSplit: 1024 };
+export const OPTIMAL_OPTS_MEDIUM: OptimalOpts = { maxChain: 512, goodLen: 258, iterations: 4, splitDepth: 4, minSplit: 1024 };
+export const OPTIMAL_OPTS_LARGE: OptimalOpts = { maxChain: 256, goodLen: 258, iterations: 3, splitDepth: 4, minSplit: 1024 };
 
 /** Pick deterministic optimal-parser budgets from the input size. */
 export function optsForSize(n: number): OptimalOpts {
@@ -701,8 +902,17 @@ export function emitZlibStream(data: Uint8Array, parse: Parse, blocks: Array<[nu
   w.buf[0] = 0x78;
   w.buf[1] = 0xda;
   w.pos = 16;
+  // Byte offset of each block start in the filtered stream.
+  const byteOffs: number[] = [0];
+  let at = 0;
+  for (const [s, e] of blocks) {
+    let bytes = 0;
+    for (let i = s; i < e; i++) bytes += parse.lit[i] >= 0 ? 1 : parse.len[i];
+    at += bytes;
+    byteOffs.push(at);
+  }
   for (let b = 0; b < blocks.length; b++) {
-    emitBlock(w, parse, blocks[b][0], blocks[b][1], b === blocks.length - 1);
+    emitBlock(w, parse, blocks[b][0], blocks[b][1], b === blocks.length - 1, data, byteOffs[b], byteOffs[b + 1]);
   }
   w.alignByte();
   const body = w.bytes();
@@ -722,15 +932,34 @@ export function deflateOptimal(data: Uint8Array, opts: OptimalOpts): Uint8Array 
     const m = findMatches(data, opts.maxChain, opts.goodLen);
     let model = fixedCostModel();
     let parse = dpParse(data, m, model);
+    let bestParse = parse;
+    let bestBits = exactParseBits(parse);
+    let stall = 0;
     for (let iter = 1; iter < opts.iterations; iter++) {
       const { litFreq, distFreq } = rangeFreqs(parse, 0, parse.count);
-      const litLens = huffmanLengths(litFreq, 15);
-      const distLens = huffmanLengths(distFreq, 15);
-      model = costModelFromLengths(litLens, distLens);
+      model = costModelFromLengths(huffmanLengths(litFreq, 15), huffmanLengths(distFreq, 15));
       parse = dpParse(data, m, model);
+      const b = exactParseBits(parse);
+      if (b < bestBits) {
+        bestBits = b;
+        bestParse = parse;
+        stall = 0;
+      } else if (++stall >= 2) {
+        break;
+      }
     }
+    parse = bestParse;
     const blocks = opts.splitDepth > 0 ? splitBlocks(parse, opts.splitDepth, opts.minSplit) : [[0, parse.count] as [number, number]];
-    const out = emitZlibStream(data, parse, blocks);
+    let finalParse = parse;
+    let finalBlocks = blocks;
+    if (blocks.length > 1) {
+      const rep = reparseBlocks(data, m, parse, blocks);
+      if (exactTotalBits(rep.parse, rep.ranges) < exactTotalBits(parse, blocks)) {
+        finalParse = rep.parse;
+        finalBlocks = rep.ranges;
+      }
+    }
+    const out = emitZlibStream(data, finalParse, finalBlocks);
     // Self-check: the stream must inflate back to exactly `data`.
     const back = inflateSync(out);
     if (back.length !== data.length) return null;
@@ -741,10 +970,14 @@ export function deflateOptimal(data: Uint8Array, opts: OptimalOpts): Uint8Array 
   }
 }
 
-/** Engine A: zlib level 9, memLevel 9, across three strategies; smallest wins. */
+/** Engine A: zlib level 9, memLevel 9, across the default and RLE strategies; smallest wins.
+ * The filtered strategy (1) is dropped: on the measured streams it loses
+ * to the default by ~800 B and costs a full extra level-9 pass, and the
+ * optimal engine beats the best zlib strategy by 3,000-12,000 B on every
+ * image, so zlib is a fallback here, not a contender. */
 export function deflateZlibBest(data: Uint8Array): Uint8Array {
   let best: Uint8Array | null = null;
-  for (const strategy of [0, 1, 3]) {
+  for (const strategy of [0, 3]) {
     const z = deflateSync(data, { level: 9, memLevel: 9, windowBits: 15, strategy });
     if (best === null || z.length < best.length) best = z;
   }

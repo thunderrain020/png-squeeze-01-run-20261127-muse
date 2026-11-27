@@ -1,8 +1,9 @@
 // scripts/benchmark.ts — benchmark the compressor against a set (practice or
 // generated): per-image and total bytes, kit score, wall-clock, and the
 // per-form/per-choice screen table used for tuning.
-// Usage: node scripts/benchmark.ts <input-dir> <manifest.json> [out-dir]
-// Defaults: practice set, out to /tmp/bench-out.
+// Usage: node scripts/benchmark.ts <input-dir> <manifest.json> [out-dir] [v1-baseline.json]
+// Defaults: practice set, out to /tmp/bench-out. The optional V1 baseline
+// JSON maps instance id -> V1 PNG bytes, printed as V1 -> V2 per image.
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { deflateSync } from 'node:zlib';
@@ -15,6 +16,10 @@ const KIT = '/home/hatch/workspace/makefun-auto/png-squeeze-01-run-20261127-kit'
 const inputDir = process.argv[2] ?? join(KIT, 'practice', 'input');
 const manifestPath = process.argv[3] ?? join(KIT, 'practice', 'reference', 'manifest.json');
 const outDir = process.argv[4] ?? '/tmp/bench-out';
+const baselinePath = process.argv[5] ?? '';
+const v1Baseline: Record<string, number> = baselinePath
+  ? (JSON.parse(readFileSync(baselinePath, 'utf8')) as Record<string, number>)
+  : {};
 
 interface Key {
   width: number;
@@ -36,9 +41,10 @@ let totalBytes = 0;
 let totalScale = 0;
 let totalBaseline = 0;
 let totalZlib9 = 0;
+let totalV1 = 0;
 let totalMs = 0;
 
-console.log('id    theme  ct ord      filter   baseline    zlib9   V1(bytes)  score   ms');
+console.log('id    theme  ct ord      filter   baseline    zlib9   V1 -> V2 (delta)  score   ms');
 for (const inst of manifest.instances) {
   const id = inst.id;
   const key = inst.key;
@@ -64,11 +70,14 @@ for (const inst of manifest.instances) {
   totalBaseline += baselinePng.length;
   totalZlib9 += result.zlib9PngBytes;
   totalMs += ms;
+  const v1 = v1Baseline[id];
+  const v1Str = v1 !== undefined ? `${grouped(v1)} -> ${grouped(result.bytes)} (${v1 - result.bytes >= 0 ? '-' : '+'}${grouped(Math.abs(v1 - result.bytes))})` : `${grouped(result.bytes)}`;
+  if (v1 !== undefined) totalV1 += v1;
   console.log(
     `${id} ${key.theme.padEnd(5)} ${String(result.colourType).padEnd(2)} ${result.order.padEnd(8)} ${result.filter.padEnd(7)} ` +
       `${String(grouped(baselinePng.length)).padStart(9)} ${String(grouped(result.zlib9PngBytes)).padStart(8)} ` +
-      `${String(grouped(result.bytes)).padStart(9)} ${score.toFixed(1).padStart(7)} ${ms.toFixed(0).padStart(6)} ` +
-      `[${result.engine}]`,
+      `${v1Str.padStart(22)} ${score.toFixed(1).padStart(7)} ${ms.toFixed(0).padStart(6)} ` +
+      `[${result.engine}]${result.runnerUp ? ` runner-up ${result.runnerUp.filter} ${grouped(result.runnerUp.bytes)} [${result.runnerUp.engine}]` : ''}`,
   );
   // Tuning table: per-form/per-choice screen sizes (zlib-6 + chunk bytes).
   const best = Math.min(...result.report.map((r) => r.screenBytes));
@@ -81,4 +90,5 @@ for (const inst of manifest.instances) {
 const mean = totalScore / manifest.instances.length;
 const totalScoreOut = Math.floor(mean * 1000 + 0.5);
 console.log(`TOTAL  score ${totalScoreOut} (mean ${mean.toFixed(1)} pts/inst)  bytes ${grouped(totalBytes)}  scale ${grouped(totalScale)} (${(100 * totalBytes / totalScale).toFixed(1)}% of scale)`);
+if (totalV1 > 0) console.log(`       V1 bytes ${grouped(totalV1)} -> V2 bytes ${grouped(totalBytes)} (delta -${grouped(totalV1 - totalBytes)}, ${((100 * (totalV1 - totalBytes)) / totalV1).toFixed(1)}%)`);
 console.log(`       baseline ${grouped(totalBaseline)}  zlib9 ${grouped(totalZlib9)}  runtime ${(totalMs / 1000).toFixed(1)}s`);

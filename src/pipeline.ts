@@ -19,8 +19,9 @@ export interface PipelineOpts {
 }
 
 export const DEFAULT_OPTS: PipelineOpts = {
-  paletteChoices: [0, 'minsum', 'lz'],
-  channelChoices: [4, 'minsum', 'pairs', 'lz'],
+  // Candidate filter sets per colour-type family, screened by fast zlib.
+  paletteChoices: [0],
+  channelChoices: [0, 'pairs', 'brute'],
   screenLevel: 6,
   useOptimal: true,
 };
@@ -34,6 +35,10 @@ export interface ImageResult {
   engine: string;
   /** zlib-9 size of the winning stream (PNG bytes, for reporting). */
   zlib9PngBytes: number;
+  /** Runner-up (second distinct candidate) when the tournament ran it.
+   *  Always null since V2 dropped the top-2 tournament (kept in the
+   *  interface so the benchmark's reporting does not need a change). */
+  runnerUp: { bytes: number; filter: string; engine: string } | null;
   /** Per-form/per-choice fast-zlib screen sizes (tuning diagnostics). */
   report: Array<{ colourType: number; order: string; choice: string; screenBytes: number }>;
 }
@@ -48,7 +53,7 @@ interface Candidate {
 /**
  * Compress one RGBA image losslessly: enumerate colour-type forms and
  * filter candidates, screen each with fast zlib, then run the dual
- * DEFLATE engine on the winner only.
+ * DEFLATE engine on the screen winner only.
  */
 export function compressImage(rgba: Uint8Array, width: number, height: number, opts: PipelineOpts = DEFAULT_OPTS): ImageResult {
   const forms = formsOf(rgba, width, height);
@@ -80,6 +85,7 @@ export function compressImage(rgba: Uint8Array, width: number, height: number, o
     filter: String(best.choice),
     engine: comp.engine,
     zlib9PngBytes: zlib9Png.length,
+    runnerUp: null,
     report,
   };
 }
