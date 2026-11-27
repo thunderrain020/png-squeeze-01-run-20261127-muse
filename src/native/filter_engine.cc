@@ -295,21 +295,48 @@ struct StripScorer {
   }
 };
 
+// ---- Precomputed 5-filter row table (V6) ----
+// All five filtered rows for every row, computed ONCE per image and
+// shared by every candidate generator (multi-scale, Viterbi, BandRefine)
+// instead of being rebuilt per candidate. Layout: table[(r*5+f)*rowBytes].
+struct FilterTable {
+  int width = 0, height = 0, bpp = 0, rowBytes = 0, stride = 0;
+  std::vector<uint8_t> t;
+  const uint8_t* row(int r, int f) const {
+    return &t[((size_t)r * 5 + (size_t)f) * (size_t)rowBytes];
+  }
+};
+
+static FilterTable BuildFilterTable(const uint8_t* samples, int width, int height, int bpp) {
+  FilterTable tab;
+  tab.width = width;
+  tab.height = height;
+  tab.bpp = bpp;
+  tab.rowBytes = width * bpp;
+  tab.stride = tab.rowBytes + 1;
+  tab.t.assign((size_t)height * 5 * (size_t)tab.rowBytes, 0);
+  for (int r = 0; r < height; r++) {
+    const uint8_t* row = samples + (size_t)r * tab.rowBytes;
+    const uint8_t* prev = r > 0 ? samples + (size_t)(r - 1) * tab.rowBytes : nullptr;
+    for (int f = 0; f < 5; f++) {
+      FilterRow(f, row, prev, tab.rowBytes, bpp,
+                &tab.t[((size_t)r * 5 + (size_t)f) * (size_t)tab.rowBytes]);
+    }
+  }
+  return tab;
+}
+
+// Forward declaration (defined below FilterCandidates' helpers).
+static std::vector<uint8_t> BuildStreamFromTable(const FilterTable& tab,
+                                                 const uint8_t* filters);
+
 // One multi-scale pass. `forward` = top-to-bottom (window = strips above);
 // backward = bottom-to-top with bottom-aligned strips (window = below).
 // Returns the full filtered stream (height * (1 + rowBytes)).
-static std::vector<uint8_t> MultiScalePass(const uint8_t* samples, int width, int height,
-                                           int bpp, int H, bool forward) {
-  const int rowBytes = width * bpp;
-  const int stride = rowBytes + 1;
-  std::vector<uint8_t> filt((size_t)height * 5 * rowBytes);
-  for (int r = 0; r < height; r++) {
-    const uint8_t* row = samples + (size_t)r * rowBytes;
-    const uint8_t* prev = r > 0 ? samples + (size_t)(r - 1) * rowBytes : nullptr;
-    for (int f = 0; f < 5; f++) {
-      FilterRow(f, row, prev, rowBytes, bpp, &filt[((size_t)r * 5 + f) * rowBytes]);
-    }
-  }
+static std::vector<uint8_t> MultiScalePass(const FilterTable& tab, const uint8_t* samples,
+                                           int width, int height, int bpp, int H, bool forward) {
+  const int rowBytes = tab.rowBytes;
+  const int stride = tab.stride;
   std::vector<std::pair<int, int>> strips;
   if (forward) {
     for (int s = 0; s < height; s += H) strips.emplace_back(s, std::min(height, s + H));
@@ -351,7 +378,7 @@ static std::vector<uint8_t> MultiScalePass(const uint8_t* samples, int width, in
       for (int r = r0; r < r1; r++) {
         size_t off = (size_t)(r - r0) * stride;
         cand[off] = (uint8_t)f;
-        std::memcpy(&cand[off + 1], &filt[((size_t)r * 5 + f) * rowBytes], (size_t)rowBytes);
+        std::memcpy(&cand[off + 1], tab.row(r, f), (size_t)rowBytes);
       }
       scorer.SetStripFreq(cand.data(), cand.size());
       int64_t score = scorer.ScoreStrip(cand.data(), cand.size());
@@ -362,8 +389,7 @@ static std::vector<uint8_t> MultiScalePass(const uint8_t* samples, int width, in
     prevFilter = bestF;
     for (int r = r0; r < r1; r++) {
       chosen.push_back((uint8_t)bestF);
-      chosen.insert(chosen.end(), &filt[((size_t)r * 5 + bestF) * rowBytes],
-                    &filt[((size_t)r * 5 + bestF) * rowBytes] + rowBytes);
+      chosen.insert(chosen.end(), tab.row(r, bestF), tab.row(r, bestF) + rowBytes);
     }
   }
   std::vector<uint8_t> out((size_t)height * stride);
@@ -376,54 +402,245 @@ static std::vector<uint8_t> MultiScalePass(const uint8_t* samples, int width, in
       for (int r = r0; r < r1; r++) {
         size_t off = (size_t)r * stride;
         out[off] = (uint8_t)f;
-        std::memcpy(&out[off + 1], &filt[((size_t)r * 5 + f) * rowBytes], (size_t)rowBytes);
+        std::memcpy(&out[off + 1], tab.row(r, f), (size_t)rowBytes);
       }
     }
   }
   return out;
 }
 
-// ---- Filter refiner ----
+// ---- 5-state Viterbi DP filter assignment (V6) ----
+// Per-row filter choice with a switch penalty, so the assignment does
+// not thrash filters (each switch breaks LZ77 matches across the row
+// boundary). Row costs come from a greedy LZ77 walk against a fixed
+// reference window (the previous 32 KB of a reference stream) with
+// per-row adaptive literal costs, mirroring StripScorer. The window
+// hash is built once per row and shared across the five filters; head
+// modifications are undone after each filter's row score, so scoring a
+// filter costs O(rowBytes), not O(32 KiB).
+struct ViterbiRowScorer {
+  std::vector<uint8_t> window;
+  std::vector<int32_t> winHead;  // 32 KiB hash over window positions
+  std::vector<int32_t> winPrev;  // prev links for window positions
+  std::vector<int32_t> head;     // working hash (restored after each row)
+  std::vector<int32_t> prev;     // working prev (W + max row length)
+  std::vector<std::pair<int, int32_t>> undo;  // (hash, old head) pairs
+  int32_t litQ[256];
+  size_t W = 0;
+
+  int matchQ(int len, int dist) const {
+    return (kLenSymBits[kLenSymOfLen[len]] + kDistCost[dist]) * 16;
+  }
+
+  void SetWindow(const uint8_t* w, size_t n) {
+    window.assign(w, w + n);
+    W = n;
+    const int kHashBits = 15;
+    const int kHashSize = 1 << kHashBits;
+    const int kHashMask = kHashSize - 1;
+    winHead.assign(kHashSize, -1);
+    winPrev.assign(W, -1);
+    auto hashAt = [&](size_t i) -> int {
+      return ((window[i] << 10) ^ (window[i + 1] << 5) ^ window[i + 2]) & kHashMask;
+    };
+    for (size_t p = 0; p + 2 < W; p++) {
+      int h = hashAt(p);
+      winPrev[p] = winHead[h];
+      winHead[h] = (int32_t)p;
+    }
+    head = winHead;
+    prev.assign(W + 8192, -1);
+    for (size_t p = 0; p < W; p++) prev[p] = winPrev[p];
+  }
+
+  // Score one stream row (filter byte + filtered bytes, length n) against
+  // the window. Returns estimated bits in 1/16-bit units.
+  int64_t ScoreRow(const uint8_t* row, size_t n) {
+    if (prev.size() < W + n) prev.resize(W + n, -1);
+    // Adaptive literal costs from this row's own byte frequencies.
+    uint32_t freq[256] = {};
+    for (size_t i = 0; i < n; i++) freq[row[i]]++;
+    for (int b = 0; b < 256; b++) {
+      double p = (double)(freq[b] + 1) / (double)(n + 256);
+      double bits = -std::log2(p);
+      if (bits < 1) bits = 1;
+      if (bits > 15) bits = 15;
+      litQ[b] = (int32_t)std::lround(bits * 16.0);
+    }
+    std::vector<int32_t> pref(n + 1, 0);
+    for (size_t i = 0; i < n; i++) pref[i + 1] = pref[i] + litQ[row[i]];
+    const int kHashBits = 15;
+    const int kHashMask = (1 << kHashBits) - 1;
+    auto byteAt = [&](size_t pos) -> uint8_t {
+      return pos < W ? window[pos] : row[pos - W];
+    };
+    auto hashAt = [&](size_t pos) -> int {
+      return ((byteAt(pos) << 10) ^ (byteAt(pos + 1) << 5) ^ byteAt(pos + 2)) & kHashMask;
+    };
+    undo.clear();
+    int64_t bitsQ = 0;
+    size_t i = 0;
+    while (i < n) {
+      size_t pos = W + i;
+      int bestLen = 0;
+      int bestDist = 0;
+      if (i + 2 < n) {
+        int h = hashAt(pos);
+        int32_t j = head[h];
+        int chain = 4;
+        int maxLen = (int)std::min<size_t>(258, n - i);
+        while (j >= 0 && chain-- > 0) {
+          int dist = (int)pos - (int)j;
+          if (dist > 32768) break;
+          int len = 0;
+          while (len < maxLen && byteAt((size_t)j + len) == row[i + len]) len++;
+          if (len > bestLen) {
+            bestLen = len;
+            bestDist = dist;
+            if (len >= maxLen) break;
+          }
+          j = prev[(size_t)j];
+        }
+      }
+      if (bestLen >= 3) {
+        int32_t mq = matchQ(bestLen, bestDist);
+        int32_t spanQ = pref[i + (size_t)bestLen] - pref[i];
+        if (mq < spanQ) {
+          bitsQ += mq;
+          for (int k = 0; k < bestLen; k++) {
+            size_t p = W + i + (size_t)k;
+            if (p + 2 < W + n) {
+              int h = hashAt(p);
+              undo.emplace_back(h, head[h]);
+              prev[p] = head[h];
+              head[h] = (int32_t)p;
+            }
+          }
+          i += (size_t)bestLen;
+          continue;
+        }
+      }
+      bitsQ += litQ[row[i]];
+      if (pos + 2 < W + n) {
+        int h = hashAt(pos);
+        undo.emplace_back(h, head[h]);
+        prev[pos] = head[h];
+        head[h] = (int32_t)pos;
+      }
+      i++;
+    }
+    // Restore the window hash (reverse order: same bucket may repeat).
+    for (size_t k = undo.size(); k-- > 0;) head[undo[k].first] = undo[k].second;
+    return bitsQ;
+  }
+};
+
+// One Viterbi pass. `forward` = top-to-bottom (window = reference bytes
+// above the row); backward = bottom-to-top (window = reference bytes
+// below). Returns the chosen filter per row.
+static std::vector<uint8_t> ViterbiPass(const FilterTable& tab,
+                                        const std::vector<uint8_t>& refStream,
+                                        int switchPenaltyQ, bool forward) {
+  const int height = tab.height;
+  const int stride = tab.stride;
+  const int rowBytes = tab.rowBytes;
+  std::vector<uint8_t> filters((size_t)height, 0);
+  std::vector<std::vector<uint8_t>> back((size_t)height, std::vector<uint8_t>(5, 0));
+  int64_t dp[5];
+  for (int f = 0; f < 5; f++) dp[f] = 0;
+  ViterbiRowScorer scorer;
+  std::vector<uint8_t> rowBuf((size_t)stride);
+  const size_t refLen = refStream.size();
+  for (int oi = 0; oi < height; oi++) {
+    int r = forward ? oi : height - 1 - oi;
+    // Reference window: bytes before this row (forward) / after it (backward).
+    size_t wStart, wLen;
+    if (forward) {
+      size_t rowOff = (size_t)r * stride;
+      wStart = rowOff > 32768 ? rowOff - 32768 : 0;
+      wLen = rowOff - wStart;
+    } else {
+      size_t rowOff = (size_t)(r + 1) * stride;
+      wStart = rowOff;
+      wLen = refLen > rowOff ? std::min<size_t>(32768, refLen - rowOff) : 0;
+    }
+    scorer.SetWindow(refStream.data() + wStart, wLen);
+    int64_t rowCost[5];
+    for (int f = 0; f < 5; f++) {
+      rowBuf[0] = (uint8_t)f;
+      std::memcpy(&rowBuf[1], tab.row(r, f), (size_t)rowBytes);
+      rowCost[f] = scorer.ScoreRow(rowBuf.data(), (size_t)stride);
+    }
+    int64_t ndp[5];
+    for (int f = 0; f < 5; f++) {
+      int64_t best = INT64_MAX;
+      uint8_t bestG = 0;
+      for (int g = 0; g < 5; g++) {
+        int64_t c = dp[g] + (g == f ? 0 : (int64_t)switchPenaltyQ);
+        if (c < best) { best = c; bestG = (uint8_t)g; }
+      }
+      ndp[f] = rowCost[f] + best;
+      back[(size_t)r][f] = bestG;
+    }
+    for (int f = 0; f < 5; f++) dp[f] = ndp[f];
+  }
+  // Backtrack from the cheapest final state.
+  int bestF = 0;
+  for (int f = 1; f < 5; f++) if (dp[f] < dp[bestF]) bestF = f;
+  for (int oi = height - 1; oi >= 0; oi--) {
+    int r = forward ? oi : height - 1 - oi;
+    filters[(size_t)r] = (uint8_t)bestF;
+    bestF = back[(size_t)r][bestF];
+  }
+  return filters;
+}
+
+// ---- Filter refiner (V6: incremental, V5-validated bands/level) ----
 // Refines an initial per-row filter array in fixed bands, accepting a
 // flip only when it strictly reduces the measured size. Deterministic.
+// Flipping a band is a memcpy from the precomputed table (no whole-stream
+// rebuild per flip), the stream is updated in place for accepted flips,
+// and one z_stream is reused for every size measurement.
+// Bands {32,16,8} and zlib level 1 throughout: the V5-validated setting.
+// (Bands 4/2/1 and level 4 were measured and REJECTED: they overfit the
+// zlib proxy and lose under full optimal DEFLATE on i004/i006/i007.)
 #include <zlib.h>
 
-static size_t Zlib1Size(const uint8_t* data, size_t n) {
-  uLongf bound = compressBound((uLong)n);
-  std::vector<uint8_t> out(bound);
-  uLongf outLen = bound;
-  if (compress2(out.data(), &outLen, data, (uLong)n, 1) != Z_OK) return SIZE_MAX;
-  return (size_t)outLen;
-}
-
-static std::vector<uint8_t> BuildStream(const uint8_t* samples, int width, int height,
-                                        int bpp, const uint8_t* filters) {
-  const int rowBytes = width * bpp;
-  const int stride = rowBytes + 1;
-  std::vector<uint8_t> out((size_t)height * stride);
-  std::vector<uint8_t> filtRow((size_t)rowBytes);
-  for (int r = 0; r < height; r++) {
-    const uint8_t* row = samples + (size_t)r * rowBytes;
-    const uint8_t* prev = r > 0 ? samples + (size_t)(r - 1) * rowBytes : nullptr;
-    FilterRow(filters[r], row, prev, rowBytes, bpp, filtRow.data());
-    size_t off = (size_t)r * stride;
-    out[off] = filters[r];
-    std::memcpy(&out[off + 1], filtRow.data(), (size_t)rowBytes);
+// Reusable zlib sizer: one z_stream, reset per call, fixed output buffer.
+struct ZlibSizer {
+  z_stream strm{};
+  std::vector<uint8_t> out;
+  ZlibSizer() {
+    out.resize(1 << 22);  // 4 MB: far above any band buffer (~240 KB max)
+    deflateInit2(&strm, 1, Z_DEFLATED, 15, 8, Z_DEFAULT_STRATEGY);
   }
-  return out;
-}
+  ~ZlibSizer() { deflateEnd(&strm); }
+  size_t Size(const uint8_t* data, size_t n, int level) {
+    deflateReset(&strm);
+    deflateParams(&strm, level, Z_DEFAULT_STRATEGY);
+    strm.next_in = const_cast<Bytef*>(data);
+    strm.avail_in = (uInt)n;
+    strm.next_out = out.data();
+    strm.avail_out = (uInt)out.size();
+    int rc = deflate(&strm, Z_FINISH);
+    if (rc != Z_STREAM_END) return SIZE_MAX;
+    return strm.total_out;
+  }
+};
 
 std::vector<uint8_t> BandRefine(const uint8_t* samples, int width, int height, int bpp,
                                 const uint8_t* initFilters, size_t initLen) {
-  const int rowBytes = width * bpp;
-  const int stride = rowBytes + 1;
+  FilterTable tab = BuildFilterTable(samples, width, height, bpp);
+  const int rowBytes = tab.rowBytes;
+  const int stride = tab.stride;
   std::vector<uint8_t> filters(initFilters, initFilters + initLen);
-  if ((int)filters.size() != height) return BuildStream(samples, width, height, bpp, filters.data());
-  std::vector<uint8_t> stream = BuildStream(samples, width, height, bpp, filters.data());
+  if ((int)filters.size() != height) filters.assign((size_t)height, 0);
+  std::vector<uint8_t> stream = BuildStreamFromTable(tab, filters.data());
+  ZlibSizer sizer;
   std::vector<uint8_t> bandBuf;
-  std::vector<uint8_t> filtRow((size_t)rowBytes);
   const int kLookRows = 8;
   for (int band : {32, 16, 8}) {
+    int level = 1;
     int step = std::max(1, band / 2);
     for (int r0 = 0; r0 < height; r0 += step) {
       int r1 = std::min(height, r0 + band);
@@ -442,49 +659,80 @@ std::vector<uint8_t> BandRefine(const uint8_t* samples, int width, int height, i
                      stream.begin() + (ptrdiff_t)(bandOff + bandLen));
       bandBuf.insert(bandBuf.end(), stream.begin() + (ptrdiff_t)lookOff,
                      stream.begin() + (ptrdiff_t)(lookOff + lookLen));
-      size_t bestSize = Zlib1Size(bandBuf.data(), bandBuf.size());
+      size_t bestSize = sizer.Size(bandBuf.data(), bandBuf.size(), level);
       int bestF = -1;
-      // Try each constant filter for the whole band.
+      // Try each constant filter for the whole band (memcpy from the table).
       for (int f = 0; f < 5; f++) {
         bandBuf.clear();
         bandBuf.insert(bandBuf.end(), stream.begin() + (ptrdiff_t)ctxStart,
                        stream.begin() + (ptrdiff_t)(ctxStart + ctxLen));
         for (int r = r0; r < r1; r++) {
-          const uint8_t* row = samples + (size_t)r * rowBytes;
-          const uint8_t* prev = r > 0 ? samples + (size_t)(r - 1) * rowBytes : nullptr;
-          FilterRow(f, row, prev, rowBytes, bpp, filtRow.data());
           bandBuf.push_back((uint8_t)f);
-          bandBuf.insert(bandBuf.end(), filtRow.begin(), filtRow.end());
+          const uint8_t* trow = tab.row(r, f);
+          bandBuf.insert(bandBuf.end(), trow, trow + rowBytes);
         }
         bandBuf.insert(bandBuf.end(), stream.begin() + (ptrdiff_t)lookOff,
                        stream.begin() + (ptrdiff_t)(lookOff + lookLen));
-        size_t s = Zlib1Size(bandBuf.data(), bandBuf.size());
+        size_t s = sizer.Size(bandBuf.data(), bandBuf.size(), level);
         if (s < bestSize) {
           bestSize = s;
           bestF = f;
         }
       }
       if (bestF >= 0) {
-        for (int r = r0; r < r1; r++) filters[r] = (uint8_t)bestF;
-        stream = BuildStream(samples, width, height, bpp, filters.data());
+        for (int r = r0; r < r1; r++) {
+          filters[r] = (uint8_t)bestF;
+          size_t off = (size_t)r * stride;
+          stream[off] = (uint8_t)bestF;
+          std::memcpy(&stream[off + 1], tab.row(r, bestF), (size_t)rowBytes);
+        }
       }
     }
   }
   return stream;
 }
 
+// Build a filtered stream from the precomputed table + one filter per row
+// (memcpy only, no FilterRow calls).
+static std::vector<uint8_t> BuildStreamFromTable(const FilterTable& tab,
+                                                 const uint8_t* filters) {
+  std::vector<uint8_t> out((size_t)tab.height * (size_t)tab.stride);
+  for (int r = 0; r < tab.height; r++) {
+    size_t off = (size_t)r * (size_t)tab.stride;
+    out[off] = filters[r];
+    std::memcpy(&out[off + 1], tab.row(r, filters[r]), (size_t)tab.rowBytes);
+  }
+  return out;
+}
+
 std::vector<FilterCandidate> FilterCandidates(const uint8_t* samples, int width,
-                                              int height, int bpp) {
+                                              int height, int bpp,
+                                              int switchPenaltyBits) {
+  FilterTable tab = BuildFilterTable(samples, width, height, bpp);
   std::vector<FilterCandidate> out;
+  std::vector<uint8_t> msFwd8, msBwd8;
   // Windowed per-row selectors, H = window height in rows, both directions.
   for (int H : {1, 4, 8, 16, 32}) {
     for (bool fwd : {true, false}) {
       FilterCandidate c;
       c.name = std::string("ms-") + (fwd ? "fwd-" : "bwd-") + std::to_string(H);
-      c.stream = MultiScalePass(samples, width, height, bpp, H, fwd);
+      c.stream = MultiScalePass(tab, samples, width, height, bpp, H, fwd);
+      if (H == 8 && fwd) msFwd8 = c.stream;
+      if (H == 8 && !fwd) msBwd8 = c.stream;
       c.estimateBits = EstimateCost(c.stream.data(), c.stream.size());
       out.push_back(std::move(c));
     }
+  }
+  // Viterbi DP (forward + backward), reference windows from the ms-8 streams.
+  const int switchQ = switchPenaltyBits * 16;
+  for (bool fwd : {true, false}) {
+    const std::vector<uint8_t>& ref = fwd ? msFwd8 : msBwd8;
+    std::vector<uint8_t> filters = ViterbiPass(tab, ref, switchQ, fwd);
+    FilterCandidate c;
+    c.name = std::string("viterbi-") + (fwd ? "fwd" : "bwd");
+    c.stream = BuildStreamFromTable(tab, filters.data());
+    c.estimateBits = EstimateCost(c.stream.data(), c.stream.size());
+    out.push_back(std::move(c));
   }
   return out;
 }

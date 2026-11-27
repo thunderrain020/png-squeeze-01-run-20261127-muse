@@ -11,7 +11,7 @@ import type { CompressResult } from './deflate_zopfli.ts';
 import { encodePng } from './png_io.ts';
 
 /** Streams at or above this size get the band-refined challenger run. */
-export const TOURNAMENT_MIN_STREAM = 500_000;
+export const TOURNAMENT_MIN_STREAM = 2_000_000;
 
 export interface PipelineOpts {
   paletteChoices: FilterChoice[];
@@ -26,6 +26,8 @@ export const DEFAULT_OPTS: PipelineOpts = {
   // Palette forms stay on filter 0 only: per-row 'brute' screens better
   // on palette streams but loses under the optimal parser (i005: screen
   // 18,464 vs 18,612, optimal 15,838 vs 14,630), so it is a trap there.
+  // V6 measured the same trap for constants/banded16 on palette
+  // (i005: banded16 screens 18,510 < 18,612 but optimal 14,435 > 14,313).
   paletteChoices: [0],
   channelChoices: [0, 'brute', 'banded32'],
   screenLevel: 6,
@@ -85,13 +87,17 @@ export function compressImage(rgba: Uint8Array, width: number, height: number, o
   let runnerUp: ImageResult['runnerUp'] = null;
   // Challenger: band-refined filters from the screen winner, run through
   // the full engine on large streams only; the smaller output wins.
-  // (Multi-scale candidates were measured and dropped: the refined
-  // stream beats or matches them on every image where either wins.)
-  // OFF by default: measured +1,230 B on practice (i003/i004/i006) but
-  // +27 s, pushing the set to ~56 s — over the 42 s budget and too
-  // close to the site's 60 s cap for the gain. Opt in with PNG_V5_F3=1
-  // (used for the ablation row in scripts/benchmark.ts).
-  if (opts.useOptimal && process.env.PNG_V5_F3 === '1' && best.stream.length >= TOURNAMENT_MIN_STREAM) {
+  // V6: OFF by default — measured +766 pts on practice but +12.2 s and
+  // +2,720 pts on fresh but +8.6 s, pushing both sets over the 42 s
+  // gate (practice 45.1 s, fresh 53.0 s). The DEFLATE-only config is
+  // the ship default (practice 32.9 s, fresh 44.4 s). Opt in with
+  // PNG_V6_TOURNAMENT=1. A zlib-9 decider runs the full engine on the
+  // challenger only when its zlib-9 size beats the winner's (measured
+  // 8/8 correct for winner-vs-refined; the estimator is 1/8 and must
+  // NOT be used here). The multi-scale / Viterbi candidates were
+  // measured and dropped: the refined stream beats or matches them on
+  // every image where either wins.
+  if (opts.useOptimal && process.env.PNG_V6_TOURNAMENT === '1' && best.stream.length >= TOURNAMENT_MIN_STREAM) {
     const rowBytes = width * best.form.bpp;
     const stride = rowBytes + 1;
     const initFilters = new Uint8Array(height);
@@ -101,15 +107,18 @@ export function compressImage(rgba: Uint8Array, width: number, height: number, o
       let same = true;
       for (let i = 0; i < refined.length; i++) if (refined[i] !== best.stream[i]) { same = false; break; }
       if (!same) {
-        const compF3 = compressDeflate(refined, deflateZlibBest(refined));
-        const pngF3 = encodePng(width, height, best.form, compF3.bytes);
-        const pngBest = encodePng(width, height, best.form, comp.bytes);
-        if (pngF3.length < pngBest.length) {
-          runnerUp = { bytes: pngBest.length, filter, engine: comp.engine };
-          comp = compF3;
-          filter = `${filter}+F3`;
-        } else {
-          runnerUp = { bytes: pngF3.length, filter: `${filter}+F3`, engine: compF3.engine };
+        const z9Refined = deflateZlibBest(refined);
+        if (z9Refined.length < comp.zlibBytes.length) {
+          const compF3 = compressDeflate(refined, z9Refined);
+          const pngF3 = encodePng(width, height, best.form, compF3.bytes);
+          const pngBest = encodePng(width, height, best.form, comp.bytes);
+          if (pngF3.length < pngBest.length) {
+            runnerUp = { bytes: pngBest.length, filter, engine: comp.engine };
+            comp = compF3;
+            filter = `${filter}+F3`;
+          } else {
+            runnerUp = { bytes: pngF3.length, filter: `${filter}+F3`, engine: compF3.engine };
+          }
         }
       }
     }

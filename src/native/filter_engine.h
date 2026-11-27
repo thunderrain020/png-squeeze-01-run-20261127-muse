@@ -21,8 +21,11 @@ double EstimateCost(const uint8_t* data, size_t n);
 // Returns the new candidates (Viterbi, multi-scale fwd/bwd H=4/8/16) with
 // their estimates filled in. The caller ranks them against the existing
 // candidates and runs full optimal DEFLATE on the best.
+// switchPenaltyBits: cost (in bits) of changing filter between adjacent
+// rows in the Viterbi DP; default 16.
 std::vector<FilterCandidate> FilterCandidates(const uint8_t* samples, int width,
-                                              int height, int bpp);
+                                              int height, int bpp,
+                                              int switchPenaltyBits = 16);
 
 // Filter refiner: starting from `initFilters` (one filter byte per row),
 // sweep fixed bands, replacing each band with the constant filter that

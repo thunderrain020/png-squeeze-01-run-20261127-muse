@@ -387,7 +387,38 @@ struct Opts {
   bool perturb = false;
   bool entropyModel = false;
   bool head2 = false;
+  /** V6: prev/prev2 as 32 KiB ring buffers (position & 32767) instead of
+      n-sized arrays. Links are only followed while dist <= 32768, and a
+      slot can only be overwritten by a position >= 32768 later, so every
+      followed link is exact. */
+  bool ringPrev = false;
+  /** V6: per-block IterateParse iterations after splitting (0 = off,
+      ReparseBlocks path is used instead). */
+  int perBlockIter = 0;
+  /** V6: adjacent-block optimization merge after SplitBlocks. */
+  bool mergeBlocks = false;
+  /** V6: mix 0.5*last model freqs into per-block iteration models. */
+  bool perBlockMix = false;
+  /** V6: one perturbed retry inside per-block iteration after a stall. */
+  bool perBlockPerturb = false;
 };
+
+// Length of the longest common prefix of data[a..] and data[b..],
+// starting at offset `start`, capped at maxLen. Compares 8 bytes at a
+// time (unaligned loads via memcpy); the differing word falls back to
+// a byte loop, so the result is endianness-independent.
+static inline int ExtendMatch(const uint8_t* data, size_t a, size_t b, int start, int maxLen) {
+  int len = start;
+  while (len + 8 <= maxLen) {
+    uint64_t w1, w2;
+    std::memcpy(&w1, data + a + len, 8);
+    std::memcpy(&w2, data + b + len, 8);
+    if (w1 != w2) break;
+    len += 8;
+  }
+  while (len < maxLen && data[a + len] == data[b + len]) len++;
+  return len;
+}
 
 static Matches FindMatches(const uint8_t* data, size_t n, const Opts& o) {
   const int hashSize = 1 << o.hashBits;
@@ -399,15 +430,22 @@ static Matches FindMatches(const uint8_t* data, size_t n, const Opts& o) {
     }
     return ((data[i] << 10) ^ (data[i + 1] << 5) ^ data[i + 2]) & hashMask;
   };
+  // Ring mode (V6): prev/prev2 are 32 KiB circular buffers indexed by
+  // position & 32767 instead of n-sized arrays (see Opts.ringPrev).
+  const int kRingBits = 15;
+  const int kRingSize = 1 << kRingBits;
+  const int kRingMask = kRingSize - 1;
+  const size_t prevSize = o.ringPrev ? (size_t)kRingSize : n;
+  auto pidx = [&](size_t p) -> size_t { return o.ringPrev ? (p & (size_t)kRingMask) : p; };
   std::vector<int32_t> head(hashSize, -1);
-  std::vector<int32_t> prev(n, -1);
+  std::vector<int32_t> prev(prevSize, -1);
   // Second chain, keyed by (run-length bucket XOR hash). Only built when
   // the flag is on.
   std::vector<int32_t> head2;
   std::vector<int32_t> prev2;
   if (o.head2) {
     head2.assign(hashSize, -1);
-    prev2.assign(n, -1);
+    prev2.assign(prevSize, -1);
   }
   std::vector<uint16_t> same(n + 1, 0);
   for (size_t ii = n; ii-- > 0;) {
@@ -416,26 +454,20 @@ static Matches FindMatches(const uint8_t* data, size_t n, const Opts& o) {
         ? (uint16_t)std::min<int>(same[i + 1] + 1, 258)
         : 1;
   }
-  for (size_t i = 0; i < n; i++) {
-    int h = i + 2 < n ? hashAt(i) : 0;
-    prev[i] = head[h];
-    head[h] = (int32_t)i;
-    if (o.head2) {
-      int h2 = i + 2 < n ? (((same[i] - 3) & 255) ^ h) & hashMask : 0;
-      prev2[i] = head2[h2];
-      head2[h2] = (int32_t)i;
-    }
-  }
+  // Single pass (V6): walk the chain from head[h] (positions < i only),
+  // then insert i. Equivalent to the old two-pass build, and required
+  // for ring prev: head[h] at walk time is exactly the old prev[i].
   Matches m;
   m.milLen.assign(n * kMilPerPos, 0);
   m.milDist.assign(n * kMilPerPos, 0);
   m.nMil.assign(n, 0);
   for (size_t i = 0; i + 2 < n; i++) {
+    int h = hashAt(i);
     int maxLen = (int)std::min<size_t>(258, n - i);
     int bl = 0;
     int nr = 0;
     bool hasLongest = false;
-    int32_t j = prev[i];
+    int32_t j = head[h];
     const std::vector<int32_t>* prevPtr = &prev;
     bool onChain2 = false;
     int chain = o.maxChain;
@@ -446,12 +478,12 @@ static Matches FindMatches(const uint8_t* data, size_t n, const Opts& o) {
         // Switch to the second chain once the best match already covers
         // the whole run at this position.
         if (o.head2 && !onChain2 && bl >= same[i]) {
-          j = prev2[i];
+          j = head2[(((same[i] - 3) & 255) ^ h) & hashMask];
           prevPtr = &prev2;
           onChain2 = true;
           continue;
         }
-        j = (*prevPtr)[j];
+        j = (*prevPtr)[pidx((size_t)j)];
         continue;
       }
       int len = 0;
@@ -460,11 +492,10 @@ static Matches FindMatches(const uint8_t* data, size_t n, const Opts& o) {
         if (s >= maxLen) {
           len = maxLen;
         } else {
-          len = s;
-          while (len < maxLen && data[j + len] == data[i + len]) len++;
+          len = ExtendMatch(data, j, i, s, maxLen);
         }
       } else {
-        while (len < maxLen && data[j + len] == data[i + len]) len++;
+        len = ExtendMatch(data, j, i, 0, maxLen);
       }
       if (len >= 3 && len > bl) {
         bl = len;
@@ -484,14 +515,22 @@ static Matches FindMatches(const uint8_t* data, size_t n, const Opts& o) {
       // Switch to the second chain once the best match already covers
       // the whole run at this position.
       if (o.head2 && !onChain2 && bl >= same[i]) {
-        j = prev2[i];
+        j = head2[(((same[i] - 3) & 255) ^ h) & hashMask];
         prevPtr = &prev2;
         onChain2 = true;
         continue;
       }
-      j = (*prevPtr)[j];
+      j = (*prevPtr)[pidx((size_t)j)];
     }
     m.nMil[i] = (uint8_t)(nr + (hasLongest ? 1 : 0));
+    // Insert i (after the walk, so the chain only ever holds < i).
+    prev[pidx(i)] = head[h];
+    head[h] = (int32_t)i;
+    if (o.head2) {
+      int h2 = (((same[i] - 3) & 255) ^ h) & hashMask;
+      prev2[pidx(i)] = head2[h2];
+      head2[h2] = (int32_t)i;
+    }
   }
   return m;
 }
@@ -1046,6 +1085,145 @@ static void ReparseBlocks(const uint8_t* data, const Matches& m, const Parse& pa
   outParse.bits = totalBits;
 }
 
+// ---- Adjacent-block optimization merge (V6) ----
+// Repeatedly merge the adjacent pair (i, i+1) with the largest saving
+// whenever BlockCost(merged) <= BlockCost(i) + BlockCost(i+1), evaluated
+// on the input parse's frequencies. Greedy best-first, ties to the
+// lowest index: deterministic. Never increases exact total bits.
+static std::vector<std::pair<int, int>> MergeAdjacentBlocks(
+    const Parse& p, std::vector<std::pair<int, int>> blocks) {
+  auto costOf = [&](int s, int e) -> int {
+    return BlockCostsFromFreqs(RangeFreqs(p, s, e), nullptr);
+  };
+  while (blocks.size() > 1) {
+    int bestI = -1;
+    int bestSave = 0;
+    for (size_t i = 0; i + 1 < blocks.size(); i++) {
+      int merged = costOf(blocks[i].first, blocks[i + 1].second);
+      int sum = costOf(blocks[i].first, blocks[i].second) +
+                costOf(blocks[i + 1].first, blocks[i + 1].second);
+      int save = sum - merged;
+      if (save > bestSave) {
+        bestSave = save;
+        bestI = (int)i;
+      }
+    }
+    if (bestI < 0) break;
+    blocks[bestI].second = blocks[bestI + 1].second;
+    blocks.erase(blocks.begin() + bestI + 1);
+  }
+  return blocks;
+}
+
+// Exact bits of one block's standalone parse (min of dynamic/fixed/stored).
+static int ExactBlockBits(const Parse& bp) {
+  BlockCost bc = BlockCosts(bp, 0, bp.count);
+  return std::min(bc.dynamic, std::min(bc.fixed, bc.stored));
+}
+
+// ---- Per-block multi-iteration optimal parsing (V6) ----
+// Each block gets its own iterated DP parse (model from that block's own
+// frequencies), keeping the strict minimum exact block bits across
+// iterations (stall-2 break). Iteration 1 is exactly ReparseBlocks, so
+// this subsumes the reparse path when perBlockIter > 0.
+static void PerBlockIterate(const uint8_t* data, const Matches& m,
+                            const Parse& parse,
+                            const std::vector<std::pair<int, int>>& blocks,
+                            Parse& outParse,
+                            std::vector<std::pair<int, int>>& outRanges,
+                            int iters, bool mix, bool perturb,
+                            bool entropyModel) {
+  outParse.lit.clear();
+  outParse.len.clear();
+  outParse.dist.clear();
+  outRanges.clear();
+  int byteAt = 0;
+  int totalBits = 0;
+  for (size_t bi = 0; bi < blocks.size(); bi++) {
+    auto& b = blocks[bi];
+    int bytes = 0;
+    for (int i = b.first; i < b.second; i++) bytes += parse.lit[i] >= 0 ? 1 : parse.len[i];
+    int bs = byteAt;
+    int be = byteAt + bytes;
+    byteAt = be;
+    Freqs f0 = RangeFreqs(parse, b.first, b.second);
+    // Iteration 1 uses the length model, exactly like ReparseBlocks, so
+    // the per-block result is never worse than the reparse baseline.
+    // (The entropy model is only used for iterations >= 2, as globally.)
+    CostModel model = CostModelFromLengths(HuffmanLengths(f0.litFreq, 15),
+                                           HuffmanLengths(f0.distFreq, 15));
+    Parse best = DpParseRange(data, m, model, (size_t)bs, (size_t)be);
+    int bestBits = ExactBlockBits(best);
+    Freqs bestFreqs = RangeFreqs(best, 0, best.count);
+    Freqs lastF = f0;
+    Parse cur = best;
+    int stall = 0;
+    bool randomized = false;
+    bool pendingPerturbed = false;
+    bool usedPerturbed = false;
+    Freqs perturbedFreqs;
+    uint32_t rs = 0x9E3779B9u ^ (uint32_t)(bi * 0x01000193u);  // fixed seed
+    auto nextRand = [&]() -> uint32_t {
+      rs ^= rs << 13;
+      rs ^= rs >> 17;
+      rs ^= rs << 5;
+      return rs;
+    };
+    for (int it = 1; it < iters; it++) {
+      Freqs f;
+      usedPerturbed = false;
+      if (pendingPerturbed) {
+        f = perturbedFreqs;
+        pendingPerturbed = false;
+        usedPerturbed = true;
+      } else {
+        f = RangeFreqs(cur, 0, cur.count);
+        if (randomized || mix) {
+          for (int i = 0; i < 286; i++) f.litFreq[i] += lastF.litFreq[i] / 2;
+          for (int i = 0; i < 30; i++) f.distFreq[i] += lastF.distFreq[i] / 2;
+        }
+      }
+      lastF = f;
+      CostModel model2 = entropyModel
+          ? CostModelFromEntropy(f.litFreq, f.distFreq)
+          : CostModelFromLengths(HuffmanLengths(f.litFreq, 15),
+                                 HuffmanLengths(f.distFreq, 15));
+      cur = DpParseRange(data, m, model2, (size_t)bs, (size_t)be);
+      int b2 = ExactBlockBits(cur);
+      if (b2 < bestBits) {
+        bestBits = b2;
+        best = cur;
+        stall = 0;
+        bestFreqs = RangeFreqs(cur, 0, cur.count);
+      } else if (++stall >= 2) {
+        break;
+      }
+      if (perturb && stall >= 1 && !usedPerturbed && !pendingPerturbed) {
+        perturbedFreqs = bestFreqs;
+        for (int i = 0; i < 286; i++)
+          if ((nextRand() >> 4) % 3 == 0)
+            perturbedFreqs.litFreq[i] = perturbedFreqs.litFreq[nextRand() % 286];
+        for (int i = 0; i < 30; i++)
+          if ((nextRand() >> 4) % 3 == 0)
+            perturbedFreqs.distFreq[i] = perturbedFreqs.distFreq[nextRand() % 30];
+        perturbedFreqs.litFreq[256] = 1;
+        pendingPerturbed = true;
+        randomized = true;
+      }
+    }
+    int start = (int)outParse.lit.size();
+    for (int i = 0; i < best.count; i++) {
+      outParse.lit.push_back(best.lit[i]);
+      outParse.len.push_back(best.len[i]);
+      outParse.dist.push_back(best.dist[i]);
+    }
+    outRanges.emplace_back(start, (int)outParse.lit.size());
+    totalBits += bestBits;
+  }
+  outParse.count = (int)outParse.lit.size();
+  outParse.bits = totalBits;
+}
+
 // ---- Emission ----
 static void EmitDynamicHeader(BitWriter& w, const std::vector<uint8_t>& litLens,
                               const std::vector<uint8_t>& distLens, const DynHeader& h) {
@@ -1226,9 +1404,24 @@ static bool ComputeParse(const uint8_t* data, size_t n, const Opts& opts,
   std::vector<std::pair<int, int>> blocks;
   if (opts.splitDepth > 0) blocks = SplitBlocks(parse, opts.splitDepth, opts.minSplit, opts.maxBlocks);
   else blocks.emplace_back(0, parse.count);
+  if (opts.mergeBlocks && blocks.size() > 1) {
+    std::vector<std::pair<int, int>> merged = MergeAdjacentBlocks(parse, blocks);
+    if (ExactTotalBits(parse, merged) <= ExactTotalBits(parse, blocks)) blocks = merged;
+  }
   finalParse = parse;
   finalBlocks = blocks;
-  if (opts.reparse && blocks.size() > 1) {
+  if (opts.perBlockIter > 0) {
+    // Per-block iteration subsumes the single reparse pass (iteration 1
+    // is exactly ReparseBlocks). Keep the strict exact-bits minimum.
+    Parse pb;
+    std::vector<std::pair<int, int>> ranges;
+    PerBlockIterate(data, m, parse, blocks, pb, ranges, opts.perBlockIter,
+                    opts.perBlockMix, opts.perBlockPerturb, opts.entropyModel);
+    if (ExactTotalBits(pb, ranges) < ExactTotalBits(parse, blocks)) {
+      finalParse = pb;
+      finalBlocks = ranges;
+    }
+  } else if (opts.reparse && blocks.size() > 1) {
     Parse rep;
     std::vector<std::pair<int, int>> ranges;
     ReparseBlocks(data, m, parse, blocks, rep, ranges);
@@ -1324,6 +1517,11 @@ napi_value DeflateOptimal(napi_env env, napi_callback_info info) {  size_t argc 
       o.perturb = GetOptBool(env, args[1], "perturb", o.perturb);
       o.entropyModel = GetOptBool(env, args[1], "entropyModel", o.entropyModel);
       o.head2 = GetOptBool(env, args[1], "head2", o.head2);
+      o.ringPrev = GetOptBool(env, args[1], "ringPrev", o.ringPrev);
+      o.perBlockIter = GetOptInt(env, args[1], "perBlockIter", o.perBlockIter);
+      o.mergeBlocks = GetOptBool(env, args[1], "mergeBlocks", o.mergeBlocks);
+      o.perBlockMix = GetOptBool(env, args[1], "perBlockMix", o.perBlockMix);
+      o.perBlockPerturb = GetOptBool(env, args[1], "perBlockPerturb", o.perBlockPerturb);
     }
   }
   std::vector<uint8_t> out = DeflateOptimalNative((const uint8_t*)data, length, o);
@@ -1371,6 +1569,11 @@ napi_value DebugParse(napi_env env, napi_callback_info info) {
       o.perturb = GetOptBool(env, args[1], "perturb", o.perturb);
       o.entropyModel = GetOptBool(env, args[1], "entropyModel", o.entropyModel);
       o.head2 = GetOptBool(env, args[1], "head2", o.head2);
+      o.ringPrev = GetOptBool(env, args[1], "ringPrev", o.ringPrev);
+      o.perBlockIter = GetOptInt(env, args[1], "perBlockIter", o.perBlockIter);
+      o.mergeBlocks = GetOptBool(env, args[1], "mergeBlocks", o.mergeBlocks);
+      o.perBlockMix = GetOptBool(env, args[1], "perBlockMix", o.perBlockMix);
+      o.perBlockPerturb = GetOptBool(env, args[1], "perBlockPerturb", o.perBlockPerturb);
     }
   }
   Parse p;
@@ -1430,11 +1633,12 @@ napi_value EstimateCost(napi_env env, napi_callback_info info) {
 }
 
 // Multi-scale + Viterbi filter candidates for an image's raw samples
-// (filter_engine.cc). Args: samples Buffer, width, height, bpp.
+// (filter_engine.cc). Args: samples Buffer, width, height, bpp,
+// optional switchPenaltyBits (default 16).
 // Returns an array of { name, stream: Buffer, estimate: number }.
 napi_value FilterCandidates(napi_env env, napi_callback_info info) {
-  size_t argc = 4;
-  napi_value args[4];
+  size_t argc = 5;
+  napi_value args[5];
   if (napi_get_cb_info(env, info, &argc, args, nullptr, nullptr) != napi_ok) return nullptr;
   if (argc < 4) return nullptr;
   napi_typedarray_type type;
@@ -1450,7 +1654,9 @@ napi_value FilterCandidates(napi_env env, napi_callback_info info) {
   if (napi_get_value_int32(env, args[3], &bpp) != napi_ok) return nullptr;
   if (width <= 0 || height <= 0 || bpp <= 0) return nullptr;
   if (length < (size_t)width * (size_t)height * (size_t)bpp) return nullptr;
-  std::vector<FilterCandidate> cands = ::FilterCandidates((const uint8_t*)data, width, height, bpp);
+  int32_t switchPenaltyBits = 16;
+  if (argc >= 5) napi_get_value_int32(env, args[4], &switchPenaltyBits);
+  std::vector<FilterCandidate> cands = ::FilterCandidates((const uint8_t*)data, width, height, bpp, (int)switchPenaltyBits);
   napi_value arr;
   if (napi_create_array_with_length(env, cands.size(), &arr) != napi_ok) return nullptr;
   for (size_t i = 0; i < cands.size(); i++) {

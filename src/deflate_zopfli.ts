@@ -932,10 +932,15 @@ function loadNative(): NativeAddon | null {
  * (optsForSize) so a failed native load still fits the wall.
  * V5: chain 1024 on all sizes, 2 iterations (measured equal-or-better
  * than 4 and ~30% faster).
+ * V6: ring prev buffers (hashBits 15, byte-identical, ~45 MB -> 0.5 MB),
+ * adjacent-block merge + per-block IterateParse 2 (pb4 measured -1,343 B
+ * on practice for +5 s but pushes fresh to 44.4 s; pb2 keeps -737 B
+ * practice / -3,070 B fresh and fits the 42 s gate on both sets:
+ * practice 30.0 s, fresh 41.4 s. pb6 adds only -258 B more for +2.5 s).
  */
-export const NATIVE_OPTS_SMALL: OptimalOpts = { maxChain: 1024, goodLen: 258, iterations: 2, splitDepth: 5, minSplit: 512, hashBytes: 3, breakLen: 0, hashBits: 21, reparse: true, maxBlocks: 30, head2: true, entropyModel: true, packageMerge: false, perturb: false };
-export const NATIVE_OPTS_MEDIUM: OptimalOpts = { maxChain: 1024, goodLen: 258, iterations: 2, splitDepth: 5, minSplit: 512, hashBytes: 3, breakLen: 0, hashBits: 21, reparse: true, maxBlocks: 30, head2: true, entropyModel: true, packageMerge: false, perturb: false };
-export const NATIVE_OPTS_LARGE: OptimalOpts = { maxChain: 1024, goodLen: 258, iterations: 2, splitDepth: 5, minSplit: 512, hashBytes: 3, breakLen: 0, hashBits: 21, reparse: true, maxBlocks: 30, head2: true, entropyModel: true, packageMerge: false, perturb: false };
+export const NATIVE_OPTS_SMALL: OptimalOpts = { maxChain: 1024, goodLen: 258, iterations: 2, splitDepth: 5, minSplit: 512, hashBytes: 3, breakLen: 0, hashBits: 15, reparse: true, maxBlocks: 30, head2: true, entropyModel: true, packageMerge: false, perturb: false, ringPrev: true, mergeBlocks: true, perBlockIter: 2 };
+export const NATIVE_OPTS_MEDIUM: OptimalOpts = { maxChain: 1024, goodLen: 258, iterations: 2, splitDepth: 5, minSplit: 512, hashBytes: 3, breakLen: 0, hashBits: 15, reparse: true, maxBlocks: 30, head2: true, entropyModel: true, packageMerge: false, perturb: false, ringPrev: true, mergeBlocks: true, perBlockIter: 2 };
+export const NATIVE_OPTS_LARGE: OptimalOpts = { maxChain: 1024, goodLen: 258, iterations: 2, splitDepth: 5, minSplit: 512, hashBytes: 3, breakLen: 0, hashBits: 15, reparse: true, maxBlocks: 30, head2: true, entropyModel: true, packageMerge: false, perturb: false, ringPrev: true, mergeBlocks: true, perBlockIter: 2 };
 
 /** Pick native-engine budgets from the input size. */
 export function optsForNativeSize(n: number): OptimalOpts {
@@ -1001,6 +1006,16 @@ export interface OptimalOpts {
   maxBlocks: number;
   /** Second hash chain. Default false. */
   head2?: boolean;
+  /** V6 (native only): 32 KiB ring prev/prev2 instead of n-sized arrays. */
+  ringPrev?: boolean;
+  /** V6 (native only): per-block IterateParse iterations after splitting (0 = off). */
+  perBlockIter?: number;
+  /** V6 (native only): adjacent-block optimization merge after SplitBlocks. */
+  mergeBlocks?: boolean;
+  /** V6 (native only): mix 0.5*last model freqs into per-block iteration. */
+  perBlockMix?: boolean;
+  /** V6 (native only): one perturbed retry inside per-block iteration. */
+  perBlockPerturb?: boolean;
   /** Fractional-bit cost model in the DP. Default false. */
   entropyModel?: boolean;
   /** Length-limited Huffman lengths. Measured worse; keep off. */
