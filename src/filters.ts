@@ -5,7 +5,7 @@
 import { deflateSync } from 'node:zlib';
 import { paeth } from './png_io.ts';
 
-export type FilterChoice = number | 'minsum' | 'pairs' | 'lz' | 'brute';
+export type FilterChoice = number | 'minsum' | 'pairs' | 'lz' | 'brute' | 'banded16' | 'banded32';
 
 /** Filter one row (cur, stride samples, bpp a pixel) against prev into out. */
 export function filterRow(type: number, cur: Uint8Array, prev: Uint8Array | null, bpp: number, out: Uint8Array): void {
@@ -91,16 +91,64 @@ const BRUTE_CONTEXT = 32768;
 const BRUTE_LEVEL = 4;
 
 /**
+ * Banded filter (oxipng-style): one filter per band of B rows, chosen by
+ * the actual zlib level-4 byte count of the whole band (with the 32 KiB
+ * written before it as dictionary), so cross-row LZ77 effects count.
+ * Deterministic: ties keep the lowest filter type.
+ */
+function filterBanded(samples: Uint8Array, width: number, height: number, bpp: number, bandRows: number, raw: Uint8Array): void {
+  const stride = width * bpp;
+  const rowLen = stride + 1;
+  const band = new Uint8Array(bandRows * rowLen);
+  for (let y0 = 0; y0 < height; y0 += bandRows) {
+    const rows = Math.min(bandRows, height - y0);
+    let bestType = 0;
+    let bestCost = Infinity;
+    for (let t = 0; t < 5; t++) {
+      for (let r = 0; r < rows; r++) {
+        const y = y0 + r;
+        const cur = samples.subarray(y * stride, (y + 1) * stride);
+        const prev = y === 0 ? null : samples.subarray((y - 1) * stride, y * stride);
+        const at = r * rowLen;
+        band[at] = t;
+        filterRow(t, cur, prev, bpp, band.subarray(at + 1, at + rowLen));
+      }
+      const outPos = y0 * rowLen;
+      const before = raw.subarray(Math.max(0, outPos - BRUTE_CONTEXT), outPos);
+      const cost = deflateSync(band.subarray(0, rows * rowLen), before.length === 0 ? { level: BRUTE_LEVEL, memLevel: 9 } : { level: BRUTE_LEVEL, memLevel: 9, dictionary: before }).length;
+      if (cost < bestCost) {
+        bestCost = cost;
+        bestType = t;
+      }
+    }
+    for (let r = 0; r < rows; r++) {
+      const y = y0 + r;
+      const cur = samples.subarray(y * stride, (y + 1) * stride);
+      const prev = y === 0 ? null : samples.subarray((y - 1) * stride, y * stride);
+      const at = y * rowLen;
+      raw[at] = bestType;
+      filterRow(bestType, cur, prev, bpp, raw.subarray(at + 1, at + rowLen));
+    }
+  }
+}
+
+/**
  * Filter an image's samples into a raw stream (filter byte + filtered row,
  * per row) by `choice`: a fixed filter 0..4, or a per-row selector:
  * 'minsum' (least signed sum), 'pairs' (fewest distinct byte pairs),
  * 'lz' (incremental-LZ hash-hit estimate), 'brute' (each row's five
- * filters weighed by zlib level 4 over the 32 KiB written before it).
+ * filters weighed by zlib level 4 over the 32 KiB written before it),
+ * 'banded16'/'banded32' (one filter per 16/32-row band, weighed by zlib
+ * level 4 over the whole band).
  * Deterministic: ties keep the lowest filter type.
  */
 export function filterImage(samples: Uint8Array, width: number, height: number, bpp: number, choice: FilterChoice): Uint8Array {
   const stride = width * bpp;
   const raw = new Uint8Array(height * (stride + 1));
+  if (choice === 'banded16' || choice === 'banded32') {
+    filterBanded(samples, width, height, bpp, choice === 'banded16' ? 16 : 32, raw);
+    return raw;
+  }
   const trial: Uint8Array[] = [];
   for (let t = 0; t < 5; t++) {
     const row = new Uint8Array(stride + 1);

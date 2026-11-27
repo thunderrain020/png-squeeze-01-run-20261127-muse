@@ -267,13 +267,18 @@ export function channelForm(rgba: Uint8Array, a: Analysis): Form {
  * the image holds at most 256 colours, plus the channel form (always when
  * grey, otherwise only when a palette is impossible — a palette of a
  * non-grey image holds it in a third of the bytes of RGB or less).
+ * Grey images with many levels skip the palette forms: the PLTE overhead
+ * (~3 bytes/level + 12) exceeds the IDAT gain measured on i004/i008
+ * (at most 42 B), so they never win; few-level grey images keep them.
  */
 export function formsOf(rgba: Uint8Array, width: number, height: number): Form[] {
   const a = analyse(rgba);
   const forms: Form[] = [];
   if (a.colours !== null) {
-    for (const order of ['freq', 'luma', 'morton', 'cooccur']) {
-      forms.push(paletteForm(rgba, a.colours, order, width, height));
+    if (!a.grey || a.colours.length <= 64) {
+      for (const order of ['freq', 'luma', 'morton', 'cooccur']) {
+        forms.push(paletteForm(rgba, a.colours, order, width, height));
+      }
     }
     if (!a.grey) return forms;
   }

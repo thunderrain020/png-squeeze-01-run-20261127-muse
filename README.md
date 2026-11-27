@@ -14,25 +14,25 @@ transparent pixels, which is never zeroed out.
 
 | Set | Score | Bytes | Scale | Runtime |
 | --- | --- | --- | --- | --- |
-| Kit practice (8 images) | 760,843 | 514,180 | 582,079 (88.3%) | ~54 s |
-| Fresh generated set (8 images) | 769,963 | 779,173 | 871,398 (89.4%) | ~55 s |
+| Kit practice (8 images) | 766,107 | 510,637 | 582,079 (87.7%) | ~30 s |
+| Fresh generated set (8 images) | 773,466 | 729,464 | 835,856 (87.3%) | ~33 s |
 
 Per-instance practice results (baseline = fixed-Paeth RGBA, zlib level 9):
 
 | ID | Theme | Colour type | Baseline | zlib-9 | This entry | Points |
 | --- | --- | --- | --- | --- | --- | --- |
-| i001 | flat | 3 palette | 25,099 | 12,497 | 10,993 | 792.3 |
-| i002 | rich | 2 RGB | 59,994 | 52,273 | 47,497 | 758.3 |
-| i003 | alpha | 6 RGBA | 107,297 | 108,156 | 96,802 | 735.2 |
-| i004 | grey | 0 grey | 159,860 | 106,248 | 96,350 | 752.1 |
-| i005 | flat | 3 palette | 30,157 | 16,552 | 14,630 | 810.9 |
-| i006 | rich | 2 RGB | 203,550 | 183,292 | 167,424 | 731.0 |
-| i007 | alpha | 6 RGBA | 78,176 | 60,890 | 58,066 | 731.2 |
-| i008 | grey | 0 grey | 44,018 | 24,900 | 22,418 | 775.8 |
+| i001 | flat | 3 palette | 25,099 | 12,497 | 10,943 | 794.8 |
+| i002 | rich | 2 RGB | 59,994 | 51,159 | 45,316 | 784.7 |
+| i003 | alpha | 6 RGBA | 107,297 | 108,156 | 96,353 | 738.0 |
+| i004 | grey | 0 grey | 159,860 | 106,248 | 96,312 | 752.4 |
+| i005 | flat | 3 palette | 30,157 | 16,552 | 14,575 | 812.8 |
+| i006 | rich | 2 RGB | 203,550 | 183,130 | 167,278 | 731.5 |
+| i007 | alpha | 6 RGBA | 78,176 | 60,587 | 57,530 | 736.7 |
+| i008 | grey | 0 grey | 44,018 | 24,900 | 22,330 | 778.0 |
 
 The live leaderboard top is 793,563. This entry trades a little size for
-a runtime safely inside the 60-second wall (54 s on the practice set,
-55 s on a freshly generated set) and a peak memory of 366 MB
+a runtime safely inside the 60-second wall (30 s on the practice set,
+33 s on a freshly generated set) and a peak memory of 387 MB
 against the 512 MB limit.
 
 ## How it works
@@ -40,9 +40,12 @@ against the 512 MB limit.
 `main.ts` reads `MAKEFUN_INPUT_DIR` (default `/input`) and writes
 `MAKEFUN_OUTPUT_DIR` (default `/output`): each set is `i001`..`i008`,
 each `/input/<id>/image.png` in, `/output/<id>/image.png` out.
-Pure TypeScript, Node 22 type stripping, no build step, no dependencies,
-no external binaries. Fully deterministic: two runs produce byte-identical
-files (verified by sha256); no wall clock is ever read.
+TypeScript, Node 22 type stripping, no build step, no dependencies.
+Compression is accelerated by a prebuilt native addon
+(`src/native/zopfli_addon.node`, N-API stable ABI), with a
+pure-TypeScript fallback when it cannot load. Fully deterministic:
+two runs produce byte-identical files (verified by sha256); no wall
+clock is ever read.
 
 ## Layout
 
@@ -51,6 +54,8 @@ files (verified by sha256); no wall clock is ever read.
 - `src/color_reduce.ts` — colour-type choice.
 - `src/filters.ts` — PNG filters.
 - `src/deflate_zopfli.ts` — DEFLATE compression.
+- `src/native/zopfli_addon.cc` — native addon source (prebuilt `.node`
+  alongside it).
 - `src/pipeline.ts` — orchestration.
 - `scripts/benchmark.ts` — benchmark a set: per-image bytes, kit score,
   and wall-clock.

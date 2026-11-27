@@ -20,8 +20,11 @@ export interface PipelineOpts {
 
 export const DEFAULT_OPTS: PipelineOpts = {
   // Candidate filter sets per colour-type family, screened by fast zlib.
+  // Palette forms stay on filter 0 only: per-row 'brute' screens better
+  // on palette streams but loses under the optimal parser (i005: screen
+  // 18,464 vs 18,612, optimal 15,838 vs 14,630), so it is a trap there.
   paletteChoices: [0],
-  channelChoices: [0, 'pairs', 'brute'],
+  channelChoices: [0, 'brute', 'banded32'],
   screenLevel: 6,
   useOptimal: true,
 };

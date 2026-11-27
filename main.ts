@@ -1,6 +1,6 @@
-// main.ts — png-squeeze-01 entry: a modular, benchmark-driven, 100%
-// deterministic lossless PNG compressor in pure TypeScript (Node 22,
-// type stripping, no build step, no dependencies).
+// main.ts — png-squeeze-01 entry: a deterministic lossless PNG
+// compressor (Node 22, type stripping, no build step, no dependencies;
+// a native addon accelerates compression, with a pure-TS fallback).
 // Reads MAKEFUN_INPUT_DIR (default /input), writes MAKEFUN_OUTPUT_DIR
 // (default /output); a set is i001..i008, each /input/<id>/image.png in,
 // /output/<id>/image.png out.

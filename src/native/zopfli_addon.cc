@@ -1,0 +1,942 @@
+// zopfli_addon.cc — native port of the pure-TS optimal DEFLATE engine
+// (src/deflate_zopfli.ts). N-API stable ABI (NAPI_VERSION=8, so the
+// prebuilt .node loads on Node 22 as well as Node 24), -O3 -flto.
+// Deterministic: fixed budgets only, no clock, no threads, no I/O.
+// The TS engine stays as the fallback when the addon cannot load.
+// Ported function by function; given identical inputs and budgets the
+// output is byte-identical to the TS engine (verified in testing).
+#define NAPI_VERSION 8
+#include <node_api.h>
+
+#include <algorithm>
+#include <cstdint>
+#include <cstring>
+#include <functional>
+#include <map>
+#include <utility>
+#include <vector>
+
+namespace {
+
+// ---- DEFLATE length / distance tables (RFC 1951) ----
+static const int kLenBase[29] = {3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258};
+static const int kLenExtra[29] = {0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0};
+static const int kDistBase[30] = {1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577};
+static const int kDistExtra[30] = {0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13};
+
+static uint8_t kLenSymOfLen[259];
+static uint8_t kDistSymOfDist[32769];
+static uint8_t kFixedLitLen[288];
+
+static void InitTables() {
+  static bool done = false;
+  if (done) return;
+  done = true;
+  std::memset(kLenSymOfLen, 0, sizeof(kLenSymOfLen));
+  for (int s = 0; s < 29; s++) {
+    int lo = kLenBase[s];
+    int hi = s == 28 ? 258 : kLenBase[s] + ((1 << kLenExtra[s]) - 1);
+    for (int l = lo; l <= hi; l++) kLenSymOfLen[l] = (uint8_t)s;
+  }
+  std::memset(kDistSymOfDist, 0, sizeof(kDistSymOfDist));
+  for (int s = 0; s < 30; s++) {
+    int lo = kDistBase[s];
+    int hi = s == 29 ? 32768 : kDistBase[s] + ((1 << kDistExtra[s]) - 1);
+    for (int d = lo; d <= hi; d++) kDistSymOfDist[d] = (uint8_t)s;
+  }
+  for (int i = 0; i < 144; i++) kFixedLitLen[i] = 8;
+  for (int i = 144; i < 256; i++) kFixedLitLen[i] = 9;
+  for (int i = 256; i < 280; i++) kFixedLitLen[i] = 7;
+  for (int i = 280; i < 288; i++) kFixedLitLen[i] = 8;
+}
+
+static uint32_t Adler32(const uint8_t* data, size_t n) {
+  uint32_t a = 1, b = 0;
+  size_t i = 0;
+  while (i < n) {
+    size_t end = n < i + 5552 ? n : i + 5552;
+    for (; i < end; i++) {
+      a += data[i];
+      b += a;
+    }
+    a %= 65521;
+    b %= 65521;
+  }
+  return (b << 16) | a;
+}
+
+// ---- Huffman code lengths (two-queue + zlib overflow redistribution) ----
+// Faithful port of huffmanLengths(): same tie-breaking, same overflow
+// count (every node deeper than maxBits, leaves and internal alike).
+static std::vector<uint8_t> HuffmanLengths(const std::vector<uint32_t>& freq, int maxBits) {
+  const int n = (int)freq.size();
+  std::vector<uint8_t> lens(n, 0);
+  std::vector<int> leaves;
+  for (int i = 0; i < n; i++) if (freq[i] > 0) leaves.push_back(i);
+  if (leaves.empty()) return lens;
+  if (leaves.size() == 1) {
+    lens[leaves[0]] = 1;
+    return lens;
+  }
+  std::sort(leaves.begin(), leaves.end(), [&](int a, int b) {
+    if (freq[a] != freq[b]) return freq[a] < freq[b];
+    return a < b;
+  });
+  // Nodes: index < n are leaves; internal nodes appended after.
+  std::vector<int32_t> nodeFreq;
+  std::vector<int> nodeLeft, nodeRight;
+  nodeFreq.reserve(2 * n);
+  nodeLeft.reserve(2 * n);
+  nodeRight.reserve(2 * n);
+  for (int i = 0; i < n; i++) {
+    nodeFreq.push_back((int32_t)freq[i]);
+    nodeLeft.push_back(-1);
+    nodeRight.push_back(-1);
+  }
+  std::vector<int> q = leaves;
+  size_t qh = 0;
+  std::vector<int> mq;
+  size_t mh = 0;
+  auto takeSmallest = [&]() -> int {
+    if (mh < mq.size() && (qh >= q.size() || nodeFreq[mq[mh]] <= nodeFreq[q[qh]])) return mq[mh++];
+    return q[qh++];
+  };
+  while ((q.size() - qh) + (mq.size() - mh) > 1) {
+    int a = takeSmallest();
+    int b = takeSmallest();
+    int next = (int)nodeFreq.size();
+    nodeFreq.push_back(nodeFreq[a] + nodeFreq[b]);
+    nodeLeft.push_back(a);
+    nodeRight.push_back(b);
+    mq.push_back(next);
+  }
+  int root = !mq.empty() ? mq.back() : q.back();
+  const int total = (int)nodeFreq.size();
+  std::vector<int16_t> depthOf(total, 0);
+  // DFS depths (iterative stack).
+  std::vector<std::pair<int, int>> stack;
+  stack.emplace_back(root, 0);
+  while (!stack.empty()) {
+    auto [node, d] = stack.back();
+    stack.pop_back();
+    depthOf[node] = (int16_t)d;
+    if (nodeLeft[node] != -1) {
+      stack.emplace_back(nodeLeft[node], d + 1);
+      stack.emplace_back(nodeRight[node], d + 1);
+    }
+  }
+  for (int s : leaves) lens[s] = (uint8_t)depthOf[s];
+  int overflow = 0;
+  for (int node = 0; node < total; node++) if (depthOf[node] > maxBits) overflow++;
+  std::vector<int32_t> blCount(maxBits + 1, 0);
+  for (int s : leaves) {
+    if (lens[s] > maxBits) lens[s] = (uint8_t)maxBits;
+    blCount[lens[s]]++;
+  }
+  if (overflow > 0) {
+    do {
+      int m = maxBits - 1;
+      while (blCount[m] == 0) m--;
+      blCount[m]--;
+      blCount[m + 1] += 2;
+      blCount[maxBits]--;
+      overflow -= 2;
+    } while (overflow > 0);
+    std::vector<int> byFreq = leaves;
+    std::sort(byFreq.begin(), byFreq.end(), [&](int a, int b) {
+      if (freq[a] != freq[b]) return freq[a] > freq[b];
+      return a < b;
+    });
+    size_t k = 0;
+    for (int bits = 1; bits <= maxBits; bits++) {
+      for (int32_t j = 0; j < blCount[bits]; j++) lens[byFreq[k++]] = (uint8_t)bits;
+    }
+  }
+  return lens;
+}
+
+// Canonical Huffman codes for `lens`.
+static void CanonicalCodes(const std::vector<uint8_t>& lens, std::vector<uint32_t>& codes) {
+  int maxBits = 1;
+  for (uint8_t l : lens) if (l > maxBits) maxBits = l;
+  std::vector<int32_t> blCount(maxBits + 1, 0);
+  for (uint8_t l : lens) if (l > 0) blCount[l]++;
+  std::vector<int32_t> nextCode(maxBits + 1, 0);
+  int32_t code = 0;
+  for (int bits = 1; bits <= maxBits; bits++) {
+    code = (code + blCount[bits - 1]) << 1;
+    nextCode[bits] = code;
+  }
+  codes.assign(lens.size(), 0);
+  for (size_t i = 0; i < lens.size(); i++) {
+    int len = lens[i];
+    if (len > 0) codes[i] = (uint32_t)nextCode[len]++;
+  }
+}
+
+// ---- Bit writer (LSB-first stream; Huffman codes go MSB-first) ----
+struct BitWriter {
+  std::vector<uint8_t> buf;
+  uint64_t bitbuf = 0;
+  int bitcnt = 0; // bits currently in bitbuf (low bits are next to emit)
+  void PutBits(uint32_t value, int len) {
+    if (len == 0) return;
+    bitbuf |= (uint64_t)(value & (len == 32 ? 0xffffffffu : ((1u << len) - 1u))) << bitcnt;
+    bitcnt += len;
+    while (bitcnt >= 8) {
+      buf.push_back((uint8_t)(bitbuf & 0xff));
+      bitbuf >>= 8;
+      bitcnt -= 8;
+    }
+  }
+  static uint32_t ReverseBits(uint32_t code, int len) {
+    uint32_t r = 0;
+    for (int i = 0; i < len; i++) {
+      r = (r << 1) | (code & 1u);
+      code >>= 1;
+    }
+    return r;
+  }
+  // Write a Huffman `code` of `len` bits, most-significant bit first.
+  void WriteCode(uint32_t code, int len) {
+    if (len == 0) return;
+    PutBits(ReverseBits(code, len), len);
+  }
+  void AlignByte() {
+    if (bitcnt > 0) {
+      buf.push_back((uint8_t)(bitbuf & 0xff));
+      bitbuf = 0;
+      bitcnt = 0;
+    }
+  }
+  void PutBytes(const uint8_t* data, size_t n) {
+    AlignByte();
+    buf.insert(buf.end(), data, data + n);
+  }
+};
+
+// ---- LZ77 hash-chain match finder (sublen milestones) ----
+static const int kMilPerPos = 6;
+
+struct Matches {
+  std::vector<uint16_t> milLen;
+  std::vector<uint16_t> milDist;
+  std::vector<uint8_t> nMil;
+};
+
+struct Opts {
+  int maxChain = 1024;
+  int goodLen = 258;
+  int iterations = 15;
+  int splitDepth = 5;
+  int minSplit = 1024;
+  int hashBytes = 3;
+  int breakLen = 0;
+  int hashBits = 21;
+  bool reparse = true;
+  int maxBlocks = 30;
+};
+
+static Matches FindMatches(const uint8_t* data, size_t n, const Opts& o) {
+  const int hashSize = 1 << o.hashBits;
+  const int hashMask = hashSize - 1;
+  auto hashAt = [&](size_t i) -> int {
+    if (o.hashBytes == 4) {
+      uint8_t b3 = i + 3 < n ? data[i + 3] : 0;
+      return ((data[i] << 12) ^ (data[i + 1] << 8) ^ (data[i + 2] << 4) ^ b3) & hashMask;
+    }
+    return ((data[i] << 10) ^ (data[i + 1] << 5) ^ data[i + 2]) & hashMask;
+  };
+  std::vector<int32_t> head(hashSize, -1);
+  std::vector<int32_t> prev(n, -1);
+  for (size_t i = 0; i < n; i++) {
+    int h = i + 2 < n ? hashAt(i) : 0;
+    prev[i] = head[h];
+    head[h] = (int32_t)i;
+  }
+  std::vector<uint16_t> same(n + 1, 0);
+  for (size_t ii = n; ii-- > 0;) {
+    size_t i = ii;
+    same[i] = (i + 1 < n && data[i] == data[i + 1])
+        ? (uint16_t)std::min<int>(same[i + 1] + 1, 258)
+        : 1;
+  }
+  Matches m;
+  m.milLen.assign(n * kMilPerPos, 0);
+  m.milDist.assign(n * kMilPerPos, 0);
+  m.nMil.assign(n, 0);
+  for (size_t i = 0; i + 2 < n; i++) {
+    int maxLen = (int)std::min<size_t>(258, n - i);
+    int bl = 0;
+    int nr = 0;
+    bool hasLongest = false;
+    int32_t j = prev[i];
+    int chain = o.maxChain;
+    while (j >= 0 && chain-- > 0) {
+      int dist = (int)i - (int)j;
+      if (dist > 32768) break;
+      if (bl > 0 && bl < maxLen && data[j + bl] != data[i + bl]) {
+        j = prev[j];
+        continue;
+      }
+      int len = 0;
+      if (same[i] > 2 && data[j] == data[i]) {
+        int s = std::min<int>(same[i], same[j]);
+        if (s >= maxLen) {
+          len = maxLen;
+        } else {
+          len = s;
+          while (len < maxLen && data[j + len] == data[i + len]) len++;
+        }
+      } else {
+        while (len < maxLen && data[j + len] == data[i + len]) len++;
+      }
+      if (len >= 3 && len > bl) {
+        bl = len;
+        if (nr < kMilPerPos - 1) {
+          m.milLen[i * kMilPerPos + nr] = (uint16_t)len;
+          m.milDist[i * kMilPerPos + nr] = (uint16_t)dist;
+          nr++;
+        } else {
+          m.milLen[i * kMilPerPos + kMilPerPos - 1] = (uint16_t)len;
+          m.milDist[i * kMilPerPos + kMilPerPos - 1] = (uint16_t)dist;
+          hasLongest = true;
+        }
+        if (len >= maxLen) break;
+        if (o.breakLen > 0 && len >= o.breakLen) break;
+        if (len >= o.goodLen) chain >>= 2;
+      }
+      j = prev[j];
+    }
+    m.nMil[i] = (uint8_t)(nr + (hasLongest ? 1 : 0));
+  }
+  return m;
+}
+
+// ---- Cost model ----
+struct CostModel {
+  int32_t litCost[256];
+  int32_t lenSymBits[29];
+  int32_t distCost[32769];
+};
+
+static CostModel CostModelFromLengths(const std::vector<uint8_t>& litLens,
+                                      const std::vector<uint8_t>& distLens) {
+  CostModel cm;
+  for (int i = 0; i < 256; i++) cm.litCost[i] = litLens[i] > 0 ? litLens[i] : 12;
+  for (int s = 0; s < 29; s++) {
+    int lb = litLens[257 + s] > 0 ? litLens[257 + s] : 12;
+    cm.lenSymBits[s] = lb + kLenExtra[s];
+  }
+  for (int d = 1; d <= 32768; d++) {
+    int s = kDistSymOfDist[d];
+    int db = distLens[s] > 0 ? distLens[s] : 12;
+    cm.distCost[d] = db + kDistExtra[s];
+  }
+  cm.distCost[0] = 0;
+  return cm;
+}
+
+static CostModel FixedCostModel() {
+  std::vector<uint8_t> distLens(30, 5);
+  std::vector<uint8_t> litLens(kFixedLitLen, kFixedLitLen + 288);
+  return CostModelFromLengths(litLens, distLens);
+}
+
+// ---- DP shortest-path parser ----
+struct Parse {
+  std::vector<int16_t> lit; // literal byte (0..255) or -1 for a match
+  std::vector<uint16_t> len;
+  std::vector<uint16_t> dist;
+  int count = 0;
+  int bits = 0;
+};
+
+static Parse DpParseRange(const uint8_t* data, const Matches& m, const CostModel& model,
+                          size_t bs, size_t be) {
+  const int n = (int)(be - bs);
+  const int32_t kInf = 0x3f3f3f3f;
+  std::vector<int32_t> cost(n + 1, kInf);
+  std::vector<int32_t> from(n + 1, 0);
+  std::vector<uint16_t> chLen(n + 1, 0);
+  std::vector<uint16_t> chDist(n + 1, 0);
+  cost[0] = 0;
+  for (size_t ii = bs; ii < be; ii++) {
+    const int k = (int)(ii - bs);
+    const int32_t ci = cost[k];
+    const int32_t cl = ci + model.litCost[data[ii]];
+    if (cl < cost[k + 1]) {
+      cost[k + 1] = cl;
+      from[k + 1] = k;
+      chLen[k + 1] = 1;
+      chDist[k + 1] = 0;
+    }
+    const int nr = m.nMil[ii];
+    int prevLen = 0;
+    for (int r = 0; r < nr; r++) {
+      int L = m.milLen[ii * kMilPerPos + r];
+      const int D = m.milDist[ii * kMilPerPos + r];
+      if (L > (int)(be - ii)) L = (int)(be - ii);
+      if (L <= prevLen) {
+        prevLen = m.milLen[ii * kMilPerPos + r];
+        continue;
+      }
+      const int32_t base = ci + model.distCost[D];
+      const int first = prevLen + 1;
+      if (first < L) {
+        const int32_t cc = base + model.lenSymBits[kLenSymOfLen[first]];
+        const int j = k + first;
+        if (cc < cost[j]) {
+          cost[j] = cc;
+          from[j] = k;
+          chLen[j] = (uint16_t)first;
+          chDist[j] = (uint16_t)D;
+        }
+      }
+      const int symLo = kLenSymOfLen[prevLen + 1];
+      const int symHi = kLenSymOfLen[L];
+      for (int s = symLo; s <= symHi; s++) {
+        const int lo = kLenBase[s];
+        const int hi = kLenBase[s] + ((1 << kLenExtra[s]) - 1);
+        const int l = L < hi ? L : hi;
+        if (l <= prevLen) continue;
+        const int32_t cc = base + model.lenSymBits[s];
+        const int j = k + l;
+        if (cc < cost[j]) {
+          cost[j] = cc;
+          from[j] = k;
+          chLen[j] = (uint16_t)l;
+          chDist[j] = (uint16_t)D;
+        }
+        if (lo > prevLen && lo < l) {
+          const int j2 = k + lo;
+          if (cc < cost[j2]) {
+            cost[j2] = cc;
+            from[j2] = k;
+            chLen[j2] = (uint16_t)lo;
+            chDist[j2] = (uint16_t)D;
+          }
+        }
+      }
+      prevLen = m.milLen[ii * kMilPerPos + r];
+    }
+  }
+  Parse p;
+  p.lit.resize(n);
+  p.len.resize(n);
+  p.dist.resize(n);
+  int count = 0;
+  int j = n;
+  while (j > 0) {
+    const int i = from[j];
+    const int l = chLen[j];
+    const int d = chDist[j];
+    if (l == 1) {
+      p.lit[count] = (int16_t)data[bs + i];
+      p.len[count] = 0;
+      p.dist[count] = 0;
+    } else {
+      p.lit[count] = -1;
+      p.len[count] = (uint16_t)l;
+      p.dist[count] = (uint16_t)d;
+    }
+    count++;
+    j = i;
+  }
+  for (int a = 0, b = count - 1; a < b; a++, b--) {
+    std::swap(p.lit[a], p.lit[b]);
+    std::swap(p.len[a], p.len[b]);
+    std::swap(p.dist[a], p.dist[b]);
+  }
+  p.lit.resize(count);
+  p.len.resize(count);
+  p.dist.resize(count);
+  p.count = count;
+  p.bits = cost[n];
+  return p;
+}
+
+struct Freqs {
+  std::vector<uint32_t> litFreq;
+  std::vector<uint32_t> distFreq;
+  int extraBits = 0;
+  int byteLen = 0;
+};
+
+static Freqs RangeFreqs(const Parse& p, int s, int e) {
+  Freqs f;
+  f.litFreq.assign(286, 0);
+  f.distFreq.assign(30, 0);
+  for (int i = s; i < e; i++) {
+    if (p.lit[i] >= 0) {
+      f.litFreq[p.lit[i]]++;
+      f.byteLen++;
+    } else {
+      f.litFreq[257 + kLenSymOfLen[p.len[i]]]++;
+      f.distFreq[kDistSymOfDist[p.dist[i]]]++;
+      f.extraBits += kLenExtra[kLenSymOfLen[p.len[i]]] + kDistExtra[kDistSymOfDist[p.dist[i]]];
+      f.byteLen += p.len[i];
+    }
+  }
+  f.litFreq[256]++;
+  return f;
+}
+
+// ---- Dynamic Huffman block header ----
+static void RleCodeLengths(const std::vector<uint8_t>& lens,
+                           std::vector<int>& syms, std::vector<int>& extras) {
+  size_t i = 0;
+  while (i < lens.size()) {
+    const int v = lens[i];
+    if (v == 0) {
+      size_t run = 1;
+      while (i + run < lens.size() && lens[i + run] == 0) run++;
+      size_t r = run;
+      while (r >= 11) {
+        size_t take = std::min(r, (size_t)138);
+        syms.push_back(18);
+        extras.push_back((int)take - 11);
+        r -= take;
+      }
+      if (r >= 3) {
+        syms.push_back(17);
+        extras.push_back((int)r - 3);
+        r = 0;
+      }
+      while (r-- > 0) {
+        syms.push_back(0);
+        extras.push_back(0);
+      }
+      i += run;
+    } else {
+      syms.push_back(v);
+      extras.push_back(0);
+      size_t run = 1;
+      while (i + run < lens.size() && lens[i + run] == v) run++;
+      size_t r = run - 1;
+      while (r >= 3) {
+        size_t take = std::min(r, (size_t)6);
+        syms.push_back(16);
+        extras.push_back((int)take - 3);
+        r -= take;
+      }
+      while (r-- > 0) {
+        syms.push_back(v);
+        extras.push_back(0);
+      }
+      i += run;
+    }
+  }
+}
+
+static const int kClOrder[19] = {16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15};
+static int ClExtraBits(int s) {
+  if (s == 16) return 2;
+  if (s == 17) return 3;
+  if (s == 18) return 7;
+  return 0;
+}
+
+struct DynHeader {
+  int bits = 0;
+  int hlit = 257;
+  int hdist = 1;
+  int hclen = 4;
+  std::vector<uint8_t> clLens;
+  std::vector<int> rleSyms;
+  std::vector<int> rleExtras;
+};
+
+static DynHeader DynamicHeader(const std::vector<uint8_t>& litLens,
+                               const std::vector<uint8_t>& distLens) {
+  DynHeader h;
+  h.hlit = 257;
+  for (int i = 285; i >= 257; i--) if (litLens[i] > 0) { h.hlit = i + 1; break; }
+  h.hdist = 1;
+  for (int i = 29; i >= 1; i--) if (distLens[i] > 0) { h.hdist = i + 1; break; }
+  std::vector<uint8_t> seq(h.hlit + h.hdist, 0);
+  for (int i = 0; i < h.hlit; i++) seq[i] = litLens[i];
+  for (int i = 0; i < h.hdist; i++) seq[h.hlit + i] = distLens[i];
+  int seqLen = (int)seq.size();
+  while (seqLen > 258 && seq[seqLen - 1] == 0) seqLen--;
+  seq.resize(seqLen);
+  RleCodeLengths(seq, h.rleSyms, h.rleExtras);
+  std::vector<uint32_t> clFreq(19, 0);
+  for (int s : h.rleSyms) clFreq[s]++;
+  h.clLens = HuffmanLengths(clFreq, 7);
+  h.hclen = 4;
+  for (int i = 18; i >= 4; i--) {
+    if (h.clLens[kClOrder[i]] > 0) { h.hclen = i + 1; break; }
+  }
+  int bits = 14 + 3 * h.hclen;
+  for (size_t k = 0; k < h.rleSyms.size(); k++) {
+    bits += h.clLens[h.rleSyms[k]] + ClExtraBits(h.rleSyms[k]);
+  }
+  h.bits = bits;
+  return h;
+}
+
+static int StoredBitsFor(int n) {
+  int chunks = std::max(1, (n + 65534) / 65535);
+  return chunks * (3 + 7 + 32) + 8 * n;
+}
+
+struct BlockCost {
+  int dynamic = 0;
+  int fixed = 0;
+  int stored = 0;
+  std::vector<uint8_t> litLens;
+  std::vector<uint8_t> distLens;
+};
+
+static BlockCost BlockCosts(const Parse& p, int s, int e) {
+  Freqs f = RangeFreqs(p, s, e);
+  BlockCost bc;
+  bc.litLens = HuffmanLengths(f.litFreq, 15);
+  bc.distLens = HuffmanLengths(f.distFreq, 15);
+  bool hasDist = false;
+  for (int i = 0; i < 30; i++) if (f.distFreq[i] > 0) hasDist = true;
+  if (!hasDist) {
+    bc.distLens.assign(30, 0);
+    bc.distLens[0] = 1;
+  }
+  DynHeader header = DynamicHeader(bc.litLens, bc.distLens);
+  int dataBits = bc.litLens[256] + f.extraBits;
+  for (int i = 0; i < 286; i++) if (f.litFreq[i] > 0) dataBits += (int)f.litFreq[i] * bc.litLens[i];
+  for (int i = 0; i < 30; i++) if (f.distFreq[i] > 0) dataBits += (int)f.distFreq[i] * bc.distLens[i];
+  bc.dynamic = 3 + header.bits + dataBits;
+  int fixedBits = kFixedLitLen[256] + f.extraBits;
+  for (int i = 0; i < 286; i++) if (f.litFreq[i] > 0) fixedBits += (int)f.litFreq[i] * kFixedLitLen[i];
+  for (int i = 0; i < 30; i++) if (f.distFreq[i] > 0) fixedBits += (int)f.distFreq[i] * 5;
+  bc.fixed = 3 + fixedBits;
+  bc.stored = StoredBitsFor(f.byteLen);
+  return bc;
+}
+
+static int ExactParseBits(const Parse& p) {
+  BlockCost bc = BlockCosts(p, 0, p.count);
+  return std::min(bc.dynamic, std::min(bc.fixed, bc.stored));
+}
+
+static int ExactTotalBits(const Parse& p, const std::vector<std::pair<int, int>>& blocks) {
+  int bits = 48;
+  for (auto& b : blocks) {
+    BlockCost bc = BlockCosts(p, b.first, b.second);
+    bits += std::min(bc.dynamic, std::min(bc.fixed, bc.stored));
+  }
+  return bits;
+}
+
+// ---- Block splitting ----
+static std::vector<std::pair<int, int>> SplitBlocks(const Parse& p, int maxDepth, int minSize, int maxBlocks) {
+  std::map<std::pair<int, int>, int> cache;
+  auto costOf = [&](int s, int e) -> int {
+    auto key = std::make_pair(s, e);
+    auto it = cache.find(key);
+    if (it != cache.end()) return it->second;
+    BlockCost bc = BlockCosts(p, s, e);
+    int v = std::min(bc.dynamic, std::min(bc.fixed, bc.stored));
+    cache[key] = v;
+    return v;
+  };
+  std::vector<std::pair<int, int>> out;
+  std::function<void(int, int, int)> rec = [&](int s, int e, int depth) {
+    int whole = costOf(s, e);
+    if (depth == 0 || e - s < minSize * 2) {
+      out.emplace_back(s, e);
+      return;
+    }
+    int span = e - s;
+    int step = std::max(minSize, span / 16);
+    std::vector<int> cands;
+    cands.push_back((s + e) >> 1);
+    for (int mid = s + step; mid < e; mid += step) {
+      if (std::find(cands.begin(), cands.end(), mid) == cands.end()) cands.push_back(mid);
+    }
+    int bestMid = -1;
+    int bestBits = whole;
+    for (int mid : cands) {
+      if (mid - s < minSize || e - mid < minSize) continue;
+      int bits = costOf(s, mid) + costOf(mid, e);
+      if (bits < bestBits) {
+        bestBits = bits;
+        bestMid = mid;
+      }
+    }
+    if (bestMid < 0) {
+      out.emplace_back(s, e);
+      return;
+    }
+    rec(s, bestMid, depth - 1);
+    rec(bestMid, e, depth - 1);
+  };
+  rec(0, p.count, maxDepth);
+  while ((int)out.size() > maxBlocks) {
+    int bestI = 0;
+    int bestExtra = 0x3f3f3f3f;
+    for (size_t i = 0; i + 1 < out.size(); i++) {
+      int merged = costOf(out[i].first, out[i + 1].second);
+      int extra = merged - costOf(out[i].first, out[i].second) - costOf(out[i + 1].first, out[i + 1].second);
+      if (extra < bestExtra) {
+        bestExtra = extra;
+        bestI = (int)i;
+      }
+    }
+    out[bestI].second = out[bestI + 1].second;
+    out.erase(out.begin() + bestI + 1);
+  }
+  return out;
+}
+
+// ---- Per-block re-parse ----
+static void ReparseBlocks(const uint8_t* data, const Matches& m, const Parse& parse,
+                          const std::vector<std::pair<int, int>>& blocks,
+                          Parse& outParse, std::vector<std::pair<int, int>>& outRanges) {
+  outParse.lit.clear();
+  outParse.len.clear();
+  outParse.dist.clear();
+  outRanges.clear();
+  int totalBits = 0;
+  int byteAt = 0;
+  for (auto& b : blocks) {
+    int bytes = 0;
+    for (int i = b.first; i < b.second; i++) bytes += parse.lit[i] >= 0 ? 1 : parse.len[i];
+    int bs = byteAt;
+    int be = byteAt + bytes;
+    byteAt = be;
+    Freqs f0 = RangeFreqs(parse, b.first, b.second);
+    CostModel model = CostModelFromLengths(HuffmanLengths(f0.litFreq, 15),
+                                           HuffmanLengths(f0.distFreq, 15));
+    Parse bp = DpParseRange(data, m, model, (size_t)bs, (size_t)be);
+    totalBits += bp.bits;
+    int start = (int)outParse.lit.size();
+    for (int i = 0; i < bp.count; i++) {
+      outParse.lit.push_back(bp.lit[i]);
+      outParse.len.push_back(bp.len[i]);
+      outParse.dist.push_back(bp.dist[i]);
+    }
+    outRanges.emplace_back(start, (int)outParse.lit.size());
+  }
+  outParse.count = (int)outParse.lit.size();
+  outParse.bits = totalBits;
+}
+
+// ---- Emission ----
+static void EmitDynamicHeader(BitWriter& w, const std::vector<uint8_t>& litLens,
+                              const std::vector<uint8_t>& distLens, const DynHeader& h) {
+  w.PutBits((uint32_t)(h.hlit - 257), 5);
+  w.PutBits((uint32_t)(h.hdist - 1), 5);
+  w.PutBits((uint32_t)(h.hclen - 4), 4);
+  std::vector<uint32_t> clCodes;
+  CanonicalCodes(h.clLens, clCodes);
+  for (int i = 0; i < h.hclen; i++) w.PutBits(h.clLens[kClOrder[i]], 3);
+  for (size_t k = 0; k < h.rleSyms.size(); k++) {
+    int s = h.rleSyms[k];
+    w.WriteCode(clCodes[s], h.clLens[s]);
+    int eb = ClExtraBits(s);
+    if (eb > 0) w.PutBits((uint32_t)h.rleExtras[k], eb);
+  }
+}
+
+static void EmitSymbols(BitWriter& w, const Parse& p, int s, int e,
+                        const std::vector<uint32_t>& litCodes, const std::vector<uint8_t>& litLens,
+                        const std::vector<uint32_t>& distCodes, const std::vector<uint8_t>& distLens) {
+  for (int i = s; i < e; i++) {
+    if (p.lit[i] >= 0) {
+      int b = p.lit[i];
+      w.WriteCode(litCodes[b], litLens[b]);
+    } else {
+      int l = p.len[i];
+      int ls = kLenSymOfLen[l];
+      int sym = 257 + ls;
+      w.WriteCode(litCodes[sym], litLens[sym]);
+      if (kLenExtra[ls] > 0) w.PutBits((uint32_t)(l - kLenBase[ls]), kLenExtra[ls]);
+      int d = p.dist[i];
+      int ds = kDistSymOfDist[d];
+      w.WriteCode(distCodes[ds], distLens[ds]);
+      if (kDistExtra[ds] > 0) w.PutBits((uint32_t)(d - kDistBase[ds]), kDistExtra[ds]);
+    }
+  }
+  w.WriteCode(litCodes[256], litLens[256]);
+}
+
+static void EmitStored(BitWriter& w, const uint8_t* data, int bs, int be, bool isFinal) {
+  int pos = bs;
+  do {
+    int len = std::min(65535, be - pos);
+    bool last = pos + len >= be;
+    w.PutBits(isFinal && last ? 1u : 0u, 1);
+    w.PutBits(0, 2);
+    w.AlignByte();
+    w.PutBits((uint32_t)len, 16);
+    w.PutBits((uint32_t)(~len & 0xffff), 16);
+    w.PutBytes(data + pos, (size_t)len);
+    pos += len;
+  } while (pos < be);
+}
+
+static void EmitBlock(BitWriter& w, const Parse& p, int s, int e, bool isFinal,
+                      const uint8_t* data, int bs, int be) {
+  BlockCost bc = BlockCosts(p, s, e);
+  if (bc.stored <= bc.dynamic && bc.stored <= bc.fixed) {
+    EmitStored(w, data, bs, be, isFinal);
+    return;
+  }
+  if (bc.dynamic <= bc.fixed) {
+    w.PutBits(isFinal ? 1u : 0u, 1);
+    w.PutBits(2, 2);
+    DynHeader header = DynamicHeader(bc.litLens, bc.distLens);
+    EmitDynamicHeader(w, bc.litLens, bc.distLens, header);
+    std::vector<uint32_t> litCodes, distCodes;
+    CanonicalCodes(bc.litLens, litCodes);
+    CanonicalCodes(bc.distLens, distCodes);
+    EmitSymbols(w, p, s, e, litCodes, bc.litLens, distCodes, bc.distLens);
+  } else {
+    w.PutBits(isFinal ? 1u : 0u, 1);
+    w.PutBits(1, 2);
+    std::vector<uint8_t> fixedLens(kFixedLitLen, kFixedLitLen + 288);
+    std::vector<uint32_t> litCodes, distCodes;
+    CanonicalCodes(fixedLens, litCodes);
+    std::vector<uint8_t> distLensF(30, 5);
+    CanonicalCodes(distLensF, distCodes);
+    EmitSymbols(w, p, s, e, litCodes, fixedLens, distCodes, distLensF);
+  }
+}
+
+
+// ---- Top level: optimal-parsing DEFLATE, full zlib stream ----
+static std::vector<uint8_t> DeflateOptimalNative(const uint8_t* data, size_t n, const Opts& opts) {
+  InitTables();
+  Matches m = FindMatches(data, n, opts);
+  CostModel model = FixedCostModel();
+  Parse parse = DpParseRange(data, m, model, 0, n);
+  Parse bestParse = parse;
+  int bestBits = ExactParseBits(parse);
+  int stall = 0;
+  for (int iter = 1; iter < opts.iterations; iter++) {
+    Freqs f = RangeFreqs(parse, 0, parse.count);
+    model = CostModelFromLengths(HuffmanLengths(f.litFreq, 15), HuffmanLengths(f.distFreq, 15));
+    parse = DpParseRange(data, m, model, 0, n);
+    int b = ExactParseBits(parse);
+    if (b < bestBits) {
+      bestBits = b;
+      bestParse = parse;
+      stall = 0;
+    } else if (++stall >= 2) {
+      break;
+    }
+  }
+  parse = bestParse;
+  std::vector<std::pair<int, int>> blocks;
+  if (opts.splitDepth > 0) blocks = SplitBlocks(parse, opts.splitDepth, opts.minSplit, opts.maxBlocks);
+  else blocks.emplace_back(0, parse.count);
+  Parse finalParse = parse;
+  std::vector<std::pair<int, int>> finalBlocks = blocks;
+  if (opts.reparse && blocks.size() > 1) {
+    Parse rep;
+    std::vector<std::pair<int, int>> ranges;
+    ReparseBlocks(data, m, parse, blocks, rep, ranges);
+    if (ExactTotalBits(rep, ranges) < ExactTotalBits(parse, blocks)) {
+      finalParse = rep;
+      finalBlocks = ranges;
+    }
+  }
+  // Emit (Adler-32 appended here, over the full input).
+  BitWriter w;
+  uint8_t hdr[2] = {0x78, 0xda};
+  w.PutBytes(hdr, 2);
+  std::vector<int> byteOffs;
+  byteOffs.push_back(0);
+  int at = 0;
+  for (auto& b : finalBlocks) {
+    int bytes = 0;
+    for (int i = b.first; i < b.second; i++) bytes += finalParse.lit[i] >= 0 ? 1 : finalParse.len[i];
+    at += bytes;
+    byteOffs.push_back(at);
+  }
+  for (size_t bi = 0; bi < finalBlocks.size(); bi++) {
+    EmitBlock(w, finalParse, finalBlocks[bi].first, finalBlocks[bi].second,
+              bi == finalBlocks.size() - 1, data, byteOffs[bi], byteOffs[bi + 1]);
+  }
+  w.AlignByte();
+  uint32_t adler = Adler32(data, n);
+  w.buf.push_back((uint8_t)(adler >> 24));
+  w.buf.push_back((uint8_t)(adler >> 16));
+  w.buf.push_back((uint8_t)(adler >> 8));
+  w.buf.push_back((uint8_t)adler);
+  return w.buf;
+}
+
+} // namespace
+
+// ---- N-API glue ----
+namespace {
+
+int GetOptInt(napi_env env, napi_value opts, const char* name, int def) {
+  napi_value v;
+  if (napi_get_named_property(env, opts, name, &v) != napi_ok) return def;
+  napi_valuetype t;
+  if (napi_typeof(env, v, &t) != napi_ok || t != napi_number) return def;
+  int32_t out = def;
+  if (napi_get_value_int32(env, v, &out) != napi_ok) return def;
+  return (int)out;
+}
+
+bool GetOptBool(napi_env env, napi_value opts, const char* name, bool def) {
+  napi_value v;
+  if (napi_get_named_property(env, opts, name, &v) != napi_ok) return def;
+  napi_valuetype t;
+  if (napi_typeof(env, v, &t) != napi_ok || t != napi_boolean) return def;
+  bool out = def;
+  if (napi_get_value_bool(env, v, &out) != napi_ok) return def;
+  return out;
+}
+
+napi_value DeflateOptimal(napi_env env, napi_callback_info info) {
+  size_t argc = 2;
+  napi_value args[2];
+  if (napi_get_cb_info(env, info, &argc, args, nullptr, nullptr) != napi_ok) return nullptr;
+  if (argc < 1) return nullptr;
+  napi_typedarray_type type;
+  size_t length = 0;
+  void* data = nullptr;
+  napi_value arraybuffer;
+  size_t byteOffset = 0;
+  if (napi_get_typedarray_info(env, args[0], &type, &length, &data, &arraybuffer, &byteOffset) != napi_ok) return nullptr;
+  if (type != napi_uint8_array || data == nullptr) return nullptr;
+  Opts o;
+  if (argc >= 2) {
+    napi_valuetype t;
+    if (napi_typeof(env, args[1], &t) == napi_ok && t == napi_object) {
+      o.maxChain = GetOptInt(env, args[1], "maxChain", o.maxChain);
+      o.goodLen = GetOptInt(env, args[1], "goodLen", o.goodLen);
+      o.iterations = GetOptInt(env, args[1], "iterations", o.iterations);
+      o.splitDepth = GetOptInt(env, args[1], "splitDepth", o.splitDepth);
+      o.minSplit = GetOptInt(env, args[1], "minSplit", o.minSplit);
+      o.hashBytes = GetOptInt(env, args[1], "hashBytes", o.hashBytes);
+      o.breakLen = GetOptInt(env, args[1], "breakLen", o.breakLen);
+      o.hashBits = GetOptInt(env, args[1], "hashBits", o.hashBits);
+      o.reparse = GetOptBool(env, args[1], "reparse", o.reparse);
+      o.maxBlocks = GetOptInt(env, args[1], "maxBlocks", o.maxBlocks);
+    }
+  }
+  std::vector<uint8_t> out = DeflateOptimalNative((const uint8_t*)data, length, o);
+  if (out.empty()) {
+    napi_value nullv;
+    napi_get_null(env, &nullv);
+    return nullv;
+  }
+  napi_value buf;
+  void* bufData = nullptr;
+  if (napi_create_buffer_copy(env, out.size(), out.data(), &bufData, &buf) != napi_ok) return nullptr;
+  return buf;
+}
+
+} // namespace
+
+NAPI_MODULE_INIT() {
+  napi_value fn;
+  if (napi_create_function(env, "deflateOptimal", NAPI_AUTO_LENGTH, DeflateOptimal, nullptr, &fn) != napi_ok) return nullptr;
+  if (napi_set_named_property(env, exports, "deflateOptimal", fn) != napi_ok) return nullptr;
+  return exports;
+}

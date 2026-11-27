@@ -221,16 +221,25 @@ export interface Matches {
  * distances without the 13x slowdown of removing the break entirely.
  * Deterministic: fixed budgets only.
  */
-export function findMatches(data: Uint8Array, maxChain: number, goodLen: number): Matches {
+export function findMatches(data: Uint8Array, maxChain: number, goodLen: number, hashBytes = 3, breakLen = 0, hashBits = 17): Matches {
   const n = data.length;
   // 17-bit hash (131,072 buckets): on i003's stream it cuts the chain
   // walk ~11% vs a 15-bit hash — the chains are mostly genuine repeats
   // of the same 3-byte pattern, not collisions, so a wider hash only
   // trims the false-collision tail.
-  const head = new Int32Array(131072).fill(-1);
+  const hashSize = 1 << hashBits;
+  const hashMask = hashSize - 1;
+  const hashAt = (i: number): number => {
+    if (hashBytes === 4) {
+      const b3 = i + 3 < n ? data[i + 3] : 0;
+      return ((data[i] << 12) ^ (data[i + 1] << 8) ^ (data[i + 2] << 4) ^ b3) & hashMask;
+    }
+    return ((data[i] << 10) ^ (data[i + 1] << 5) ^ data[i + 2]) & hashMask;
+  };
+  const head = new Int32Array(hashSize).fill(-1);
   const prev = new Int32Array(n);
   for (let i = 0; i < n; i++) {
-    const h = i + 2 < n ? ((data[i] << 10) ^ (data[i + 1] << 5) ^ data[i + 2]) & 131071 : 0;
+    const h = i + 2 < n ? hashAt(i) : 0;
     prev[i] = head[h];
     head[h] = i;
   }
@@ -286,6 +295,7 @@ export function findMatches(data: Uint8Array, maxChain: number, goodLen: number)
         }
         // Nothing can beat the longest possible match: stop the walk.
         if (len >= maxLen) break;
+        if (breakLen > 0 && len >= breakLen) break;
         if (len >= goodLen) chain >>= 2;
       }
       j = prev[j];
@@ -398,10 +408,12 @@ export function dpParseRange(data: Uint8Array, m: Matches, model: CostModel, bs:
       // Every length-symbol boundary in this range, at BOTH ends of the
       // symbol's span: the longest length (furthest landing) and the
       // shortest (a different landing that can set up a better following
-      // match).
-      for (let s = 0; s < 29; s++) {
+      // match). Only symbols whose span intersects (prevLen, L] can
+      // relax anything; the loop below used to scan all 29 and skip.
+      const symLo = LEN_SYM_OF_LEN[prevLen + 1];
+      const symHi = LEN_SYM_OF_LEN[L];
+      for (let s = symLo; s <= symHi; s++) {
         const lo = LEN_BASE[s];
-        if (lo > L) break;
         const hi = LEN_BASE[s] + ((1 << LEN_EXTRA[s]) - 1);
         const l = L < hi ? L : hi;
         if (l <= prevLen) continue;
@@ -651,7 +663,7 @@ function exactTotalBits(p: Parse, blocks: Array<[number, number]>): number {
  * exact single-block costs beat the whole range's, then recurse into both
  * halves. Deterministic, bounded depth / minimum size / at most 15 blocks.
  */
-export function splitBlocks(p: Parse, maxDepth: number, minSize: number): Array<[number, number]> {
+export function splitBlocks(p: Parse, maxDepth: number, minSize: number, maxBlocks = 15): Array<[number, number]> {
   const cache = new Map<string, number>();
   const costOf = (s: number, e: number): number => {
     const key = s + ',' + e;
@@ -693,8 +705,8 @@ export function splitBlocks(p: Parse, maxDepth: number, minSize: number): Array<
     rec(bestMid, e, depth - 1);
   };
   rec(0, p.count, maxDepth);
-  // At most 15 blocks: merge the adjacent pair whose merge costs least.
-  while (out.length > 15) {
+  // At most maxBlocks blocks: merge the adjacent pair whose merge costs least.
+  while (out.length > maxBlocks) {
     let bestI = 0;
     let bestExtra = Infinity;
     for (let i = 0; i + 1 < out.length; i++) {
@@ -860,7 +872,70 @@ export function storedZlib(data: Uint8Array): Uint8Array {
   return out;
 }
 
-// ---- Top level ----
+// ---- Native engine (N-API addon, with pure-TS fallback) ----
+// The addon is a port of deflateOptimal below (same algorithm, same
+// budgets when given the same opts — byte-identical output in testing).
+// It loads lazily; any load failure, null result, or inflate mismatch
+// falls back to the pure-TS engine. The addon is a prebuilt .node in
+// the repository (N-API stable ABI, so it loads on Node 22 and Node 24).
+import { createRequire } from 'node:module';
+
+interface NativeAddon {
+  deflateOptimal: (data: Uint8Array, opts: OptimalOpts) => Uint8Array | null;
+}
+
+let nativeAddon: NativeAddon | null = null;
+let nativeTried = false;
+
+function loadNative(): NativeAddon | null {
+  if (nativeTried) return nativeAddon;
+  nativeTried = true;
+  try {
+    const req = createRequire(import.meta.url);
+    const mod = req('./native/zopfli_addon.node') as NativeAddon;
+    if (mod && typeof mod.deflateOptimal === 'function') nativeAddon = mod;
+  } catch {
+    nativeAddon = null;
+  }
+  return nativeAddon;
+}
+
+/**
+ * Quality budgets for the native engine: it runs the same algorithm
+ * ~2x faster than the TS engine, so it can afford deeper chains and
+ * more refinement passes. The TS fallback keeps the faster budgets
+ * (optsForSize) so a failed native load still fits the wall.
+ */
+export const NATIVE_OPTS_SMALL: OptimalOpts = { maxChain: 1024, goodLen: 258, iterations: 6, splitDepth: 5, minSplit: 512, hashBytes: 3, breakLen: 0, hashBits: 21, reparse: true, maxBlocks: 30 };
+export const NATIVE_OPTS_MEDIUM: OptimalOpts = { maxChain: 512, goodLen: 258, iterations: 4, splitDepth: 5, minSplit: 512, hashBytes: 3, breakLen: 0, hashBits: 21, reparse: true, maxBlocks: 30 };
+export const NATIVE_OPTS_LARGE: OptimalOpts = { maxChain: 256, goodLen: 258, iterations: 4, splitDepth: 5, minSplit: 512, hashBytes: 3, breakLen: 0, hashBits: 21, reparse: true, maxBlocks: 30 };
+
+/** Pick native-engine budgets from the input size. */
+export function optsForNativeSize(n: number): OptimalOpts {
+  if (n <= 1_000_000) return NATIVE_OPTS_SMALL;
+  if (n <= 3_000_000) return NATIVE_OPTS_MEDIUM;
+  return NATIVE_OPTS_LARGE;
+}
+
+/**
+ * Run the native engine on `data` and verify the result inflates back
+ * byte-identically (via zlib). Returns null on any load failure, null
+ * result, or verification mismatch, so the caller falls back to TS.
+ */
+export function deflateNative(data: Uint8Array, opts: OptimalOpts): Uint8Array | null {
+  const addon = loadNative();
+  if (addon === null) return null;
+  try {
+    const out = addon.deflateOptimal(data, opts);
+    if (out === null || !(out instanceof Uint8Array) || out.length === 0) return null;
+    const back = inflateSync(out);
+    if (back.length !== data.length) return null;
+    for (let i = 0; i < data.length; i++) if (back[i] !== data[i]) return null;
+    return out;
+  } catch {
+    return null;
+  }
+}
 
 export interface OptimalOpts {
   maxChain: number;
@@ -868,6 +943,16 @@ export interface OptimalOpts {
   iterations: number;
   splitDepth: number;
   minSplit: number;
+  /** Bytes hashed per position (3 = V2; 4 shortens chains, drops len-3 matches whose 4th byte differs). */
+  hashBytes: number;
+  /** Stop the chain walk once a match of this length is found (0 = never). */
+  breakLen: number;
+  /** Hash table bits (17 = V2; 19 is byte-identical on the measured streams and ~16% faster). */
+  hashBits: number;
+  /** Re-parse split blocks with each block's own cost model (default true). */
+  reparse: boolean;
+  /** Maximum blocks after splitting (default 15). */
+  maxBlocks: number;
 }
 
 /**
@@ -879,9 +964,9 @@ export interface OptimalOpts {
  * 258 hits the max-length break first).
  * Chain depth is 1024 up to 1 MB, 512 up to 3 MB, and 256 above.
  */
-export const OPTIMAL_OPTS_SMALL: OptimalOpts = { maxChain: 1024, goodLen: 258, iterations: 8, splitDepth: 4, minSplit: 1024 };
-export const OPTIMAL_OPTS_MEDIUM: OptimalOpts = { maxChain: 512, goodLen: 258, iterations: 4, splitDepth: 4, minSplit: 1024 };
-export const OPTIMAL_OPTS_LARGE: OptimalOpts = { maxChain: 256, goodLen: 258, iterations: 3, splitDepth: 4, minSplit: 1024 };
+export const OPTIMAL_OPTS_SMALL: OptimalOpts = { maxChain: 1024, goodLen: 258, iterations: 4, splitDepth: 5, minSplit: 512, hashBytes: 3, breakLen: 0, hashBits: 21, reparse: true, maxBlocks: 30 };
+export const OPTIMAL_OPTS_MEDIUM: OptimalOpts = { maxChain: 256, goodLen: 258, iterations: 4, splitDepth: 5, minSplit: 512, hashBytes: 3, breakLen: 0, hashBits: 21, reparse: true, maxBlocks: 30 };
+export const OPTIMAL_OPTS_LARGE: OptimalOpts = { maxChain: 128, goodLen: 258, iterations: 3, splitDepth: 5, minSplit: 512, hashBytes: 3, breakLen: 0, hashBits: 21, reparse: true, maxBlocks: 30 };
 
 /** Pick deterministic optimal-parser budgets from the input size. */
 export function optsForSize(n: number): OptimalOpts {
@@ -929,7 +1014,7 @@ export function emitZlibStream(data: Uint8Array, parse: Parse, blocks: Array<[nu
  */
 export function deflateOptimal(data: Uint8Array, opts: OptimalOpts): Uint8Array | null {
   try {
-    const m = findMatches(data, opts.maxChain, opts.goodLen);
+    const m = findMatches(data, opts.maxChain, opts.goodLen, opts.hashBytes, opts.breakLen, opts.hashBits);
     let model = fixedCostModel();
     let parse = dpParse(data, m, model);
     let bestParse = parse;
@@ -949,10 +1034,10 @@ export function deflateOptimal(data: Uint8Array, opts: OptimalOpts): Uint8Array 
       }
     }
     parse = bestParse;
-    const blocks = opts.splitDepth > 0 ? splitBlocks(parse, opts.splitDepth, opts.minSplit) : [[0, parse.count] as [number, number]];
+    const blocks = opts.splitDepth > 0 ? splitBlocks(parse, opts.splitDepth, opts.minSplit, opts.maxBlocks) : [[0, parse.count] as [number, number]];
     let finalParse = parse;
     let finalBlocks = blocks;
-    if (blocks.length > 1) {
+    if (opts.reparse && blocks.length > 1) {
       const rep = reparseBlocks(data, m, parse, blocks);
       if (exactTotalBits(rep.parse, rep.ranges) < exactTotalBits(parse, blocks)) {
         finalParse = rep.parse;
@@ -970,35 +1055,34 @@ export function deflateOptimal(data: Uint8Array, opts: OptimalOpts): Uint8Array 
   }
 }
 
-/** Engine A: zlib level 9, memLevel 9, across the default and RLE strategies; smallest wins.
- * The filtered strategy (1) is dropped: on the measured streams it loses
- * to the default by ~800 B and costs a full extra level-9 pass, and the
- * optimal engine beats the best zlib strategy by 3,000-12,000 B on every
- * image, so zlib is a fallback here, not a contender. */
+/** Engine A: zlib level 9, memLevel 9, default strategy. The RLE strategy
+ * is dropped: on the measured streams it produces 1.3-2.5x the bytes of
+ * the default (up to 1.29 MB on i002) and never wins, while costing a
+ * full extra level-9 pass. */
 export function deflateZlibBest(data: Uint8Array): Uint8Array {
-  let best: Uint8Array | null = null;
-  for (const strategy of [0, 3]) {
-    const z = deflateSync(data, { level: 9, memLevel: 9, windowBits: 15, strategy });
-    if (best === null || z.length < best.length) best = z;
-  }
-  return best as Uint8Array;
+  return deflateSync(data, { level: 9, memLevel: 9, windowBits: 15, strategy: 0 });
 }
 
 export interface CompressResult {
   bytes: Uint8Array;
-  engine: 'zlib' | 'optimal' | 'stored';
+  engine: 'zlib' | 'optimal' | 'stored' | 'native';
   /** Engine A's best stream (for reporting without recompressing). */
   zlibBytes: Uint8Array;
 }
 
 /**
- * Compress `data` with both engines and emit the strictly smallest valid
- * zlib stream (Engine B only when strictly fewer bytes than Engine A).
- * `zlibBest` may be precomputed (Engine A's best stream) to avoid doing
- * it twice.
+ * Compress `data` with the native engine first (quality budgets, verified
+ * by inflate), then the pure-TS optimal engine (fast fallback budgets),
+ * and emit the strictly smallest valid zlib stream (only when strictly
+ * fewer bytes than Engine A). `zlibBest` may be precomputed (Engine A's
+ * best stream) to avoid doing it twice.
  */
 export function compressDeflate(data: Uint8Array, zlibBest: Uint8Array | null = null): CompressResult {
   const zb = zlibBest ?? deflateZlibBest(data);
+  const native = deflateNative(data, optsForNativeSize(data.length));
+  if (native !== null && native.length < zb.length) {
+    return { bytes: native, engine: 'native', zlibBytes: zb };
+  }
   const optimal = deflateOptimal(data, optsForSize(data.length));
   if (optimal !== null && optimal.length < zb.length) {
     return { bytes: optimal, engine: 'optimal', zlibBytes: zb };
