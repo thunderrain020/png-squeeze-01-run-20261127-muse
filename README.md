@@ -14,25 +14,26 @@ transparent pixels, which is never zeroed out.
 
 | Set | Score | Bytes | Scale | Runtime |
 | --- | --- | --- | --- | --- |
-| Kit practice (8 images) | 766,107 | 510,637 | 582,079 (87.7%) | ~30 s |
-| Fresh generated set (8 images) | 773,466 | 729,464 | 835,856 (87.3%) | ~33 s |
+| Kit practice (8 images) | 771,463 | 499,157 | 582,079 (85.8%) | ~37–46 s |
+| Fresh generated set, seed png-squeeze-bench-4 (8 images) | 760,435 | 802,093 | 915,356 (87.6%) | ~43 s |
 
 Per-instance practice results (baseline = fixed-Paeth RGBA, zlib level 9):
 
 | ID | Theme | Colour type | Baseline | zlib-9 | This entry | Points |
 | --- | --- | --- | --- | --- | --- | --- |
 | i001 | flat | 3 palette | 25,099 | 12,497 | 10,943 | 794.8 |
-| i002 | rich | 2 RGB | 59,994 | 51,159 | 45,316 | 784.7 |
-| i003 | alpha | 6 RGBA | 107,297 | 108,156 | 96,353 | 738.0 |
+| i002 | rich | 2 RGB | 59,994 | 51,159 | 45,872 | 777.9 |
+| i003 | alpha | 6 RGBA | 107,297 | 108,156 | 93,675 | 754.5 |
 | i004 | grey | 0 grey | 159,860 | 106,248 | 96,312 | 752.4 |
 | i005 | flat | 3 palette | 30,157 | 16,552 | 14,575 | 812.8 |
-| i006 | rich | 2 RGB | 203,550 | 183,130 | 167,278 | 731.5 |
-| i007 | alpha | 6 RGBA | 78,176 | 60,587 | 57,530 | 736.7 |
+| i006 | rich | 2 RGB | 203,550 | 183,130 | 157,826 | 765.5 |
+| i007 | alpha | 6 RGBA | 78,176 | 60,587 | 57,624 | 735.7 |
 | i008 | grey | 0 grey | 44,018 | 24,900 | 22,330 | 778.0 |
 
-The live leaderboard top is 793,563. This entry trades a little size for
-a runtime safely inside the 60-second wall (30 s on the practice set,
-33 s on a freshly generated set) and a peak memory of 387 MB
+The live leaderboard top is 800,545. This entry trades a little size for
+a runtime safely inside the 60-second wall (37–46 s on the practice set
+across repeated runs — wall time is noisy on shared CPUs — 43 s on a
+freshly generated set) and a peak memory of 399 MB
 against the 512 MB limit.
 
 ## How it works
@@ -56,6 +57,9 @@ clock is ever read.
 - `src/deflate_zopfli.ts` — DEFLATE compression.
 - `src/native/zopfli_addon.cc` — native addon source (prebuilt `.node`
   alongside it).
+- `src/native/filter_engine.h` / `filter_engine.cc` — native filter
+  candidates and cost estimator (addon exports `filterCandidates` and
+  `estimateCost`).
 - `src/pipeline.ts` — orchestration.
 - `scripts/benchmark.ts` — benchmark a set: per-image bytes, kit score,
   and wall-clock.

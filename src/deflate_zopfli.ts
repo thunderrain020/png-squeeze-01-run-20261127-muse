@@ -336,6 +336,24 @@ export function fixedCostModel(): CostModel {
   return costModelFromLengths(FIXED_LIT_LEN, distLens);
 }
 
+/**
+ * Second basin seed: literal costs from Laplace-smoothed raw byte
+ * frequencies, length symbols rare (all count 1), distances flat 5 bits.
+ * Measured (2026-11-27): converges to a much better local optimum than
+ * the fixed seed on rich/alpha streams (i006 -9,652 B, i003 -2,878 B with
+ * full block-cost accounting; worse on i004 +2,122 B, ~neutral elsewhere),
+ * so both basins run and the minimum is kept.
+ */
+export function laplaceCostModel(data: Uint8Array): CostModel {
+  const counts = new Uint32Array(256);
+  for (let i = 0; i < data.length; i++) counts[data[i]]++;
+  const lf = new Uint32Array(286);
+  for (let i = 0; i < 256; i++) lf[i] = counts[i] + 1;
+  lf[256] = 1;
+  for (let s = 0; s < 29; s++) lf[257 + s] = 1;
+  return costModelFromLengths(huffmanLengths(lf, 15), new Uint8Array(30).fill(5));
+}
+
 // ---- DP shortest-path parser ----
 export interface Parse {
   /** Per symbol: literal byte (0..255) or -1 for a match. */
@@ -907,8 +925,8 @@ function loadNative(): NativeAddon | null {
  * (optsForSize) so a failed native load still fits the wall.
  */
 export const NATIVE_OPTS_SMALL: OptimalOpts = { maxChain: 1024, goodLen: 258, iterations: 6, splitDepth: 5, minSplit: 512, hashBytes: 3, breakLen: 0, hashBits: 21, reparse: true, maxBlocks: 30 };
-export const NATIVE_OPTS_MEDIUM: OptimalOpts = { maxChain: 512, goodLen: 258, iterations: 4, splitDepth: 5, minSplit: 512, hashBytes: 3, breakLen: 0, hashBits: 21, reparse: true, maxBlocks: 30 };
-export const NATIVE_OPTS_LARGE: OptimalOpts = { maxChain: 256, goodLen: 258, iterations: 4, splitDepth: 5, minSplit: 512, hashBytes: 3, breakLen: 0, hashBits: 21, reparse: true, maxBlocks: 30 };
+export const NATIVE_OPTS_MEDIUM: OptimalOpts = { maxChain: 256, goodLen: 258, iterations: 4, splitDepth: 5, minSplit: 512, hashBytes: 3, breakLen: 0, hashBits: 21, reparse: true, maxBlocks: 30 };
+export const NATIVE_OPTS_LARGE: OptimalOpts = { maxChain: 128, goodLen: 258, iterations: 4, splitDepth: 5, minSplit: 512, hashBytes: 3, breakLen: 0, hashBits: 21, reparse: true, maxBlocks: 30 };
 
 /** Pick native-engine budgets from the input size. */
 export function optsForNativeSize(n: number): OptimalOpts {
@@ -1015,25 +1033,36 @@ export function emitZlibStream(data: Uint8Array, parse: Parse, blocks: Array<[nu
 export function deflateOptimal(data: Uint8Array, opts: OptimalOpts): Uint8Array | null {
   try {
     const m = findMatches(data, opts.maxChain, opts.goodLen, opts.hashBytes, opts.breakLen, opts.hashBits);
-    let model = fixedCostModel();
-    let parse = dpParse(data, m, model);
-    let bestParse = parse;
-    let bestBits = exactParseBits(parse);
-    let stall = 0;
-    for (let iter = 1; iter < opts.iterations; iter++) {
-      const { litFreq, distFreq } = rangeFreqs(parse, 0, parse.count);
-      model = costModelFromLengths(huffmanLengths(litFreq, 15), huffmanLengths(distFreq, 15));
-      parse = dpParse(data, m, model);
-      const b = exactParseBits(parse);
-      if (b < bestBits) {
-        bestBits = b;
-        bestParse = parse;
-        stall = 0;
-      } else if (++stall >= 2) {
-        break;
+    // Dual basin: fixed seed and Laplace seed; keep the minimum-bit parse.
+    const iterate = (model0: CostModel): Parse => {
+      let model = model0;
+      let parse = dpParse(data, m, model);
+      let bestParse = parse;
+      let bestBits = exactParseBits(parse);
+      let stall = 0;
+      for (let iter = 1; iter < opts.iterations; iter++) {
+        const { litFreq, distFreq } = rangeFreqs(parse, 0, parse.count);
+        model = costModelFromLengths(huffmanLengths(litFreq, 15), huffmanLengths(distFreq, 15));
+        parse = dpParse(data, m, model);
+        const b = exactParseBits(parse);
+        if (b < bestBits) {
+          bestBits = b;
+          bestParse = parse;
+          stall = 0;
+        } else if (++stall >= 2) {
+          break;
+        }
       }
+      return bestParse;
+    };
+    const parseA = iterate(fixedCostModel());
+    // The Laplace basin only runs on streams > 1 MB (it never wins on small
+    // streams in practice; see the C++ engine's comment).
+    let parse = parseA;
+    if (data.length > 1000000) {
+      const parseB = iterate(laplaceCostModel(data));
+      if (exactParseBits(parseB) < exactParseBits(parseA)) parse = parseB;
     }
-    parse = bestParse;
     const blocks = opts.splitDepth > 0 ? splitBlocks(parse, opts.splitDepth, opts.minSplit, opts.maxBlocks) : [[0, parse.count] as [number, number]];
     let finalParse = parse;
     let finalBlocks = blocks;

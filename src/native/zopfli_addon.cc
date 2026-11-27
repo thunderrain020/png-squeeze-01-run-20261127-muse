@@ -8,6 +8,8 @@
 #define NAPI_VERSION 8
 #include <node_api.h>
 
+#include "filter_engine.h"
+
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
@@ -341,6 +343,23 @@ static CostModel FixedCostModel() {
   std::vector<uint8_t> distLens(30, 5);
   std::vector<uint8_t> litLens(kFixedLitLen, kFixedLitLen + 288);
   return CostModelFromLengths(litLens, distLens);
+}
+
+// Second basin seed: literal costs from Laplace-smoothed raw byte
+// frequencies, length symbols rare (all count 1), distances flat 5 bits.
+// Measured (2026-11-27): this seed's iteration converges to a much better
+// local optimum than the fixed seed on rich/alpha streams (i006 -9,652 B,
+// i003 -2,878 B with full block-cost accounting; worse on i004 +2,122 B,
+// ~neutral elsewhere), so both basins are run and the minimum kept.
+static CostModel LaplaceCostModel(const uint8_t* data, size_t n) {
+  std::vector<uint32_t> counts(256, 0);
+  for (size_t i = 0; i < n; i++) counts[data[i]]++;
+  std::vector<uint32_t> lf(286, 0);
+  for (int i = 0; i < 256; i++) lf[i] = counts[i] + 1;
+  lf[256] = 1;
+  for (int s = 0; s < 29; s++) lf[257 + s] = 1;
+  std::vector<uint8_t> distLens(30, 5);
+  return CostModelFromLengths(HuffmanLengths(lf, 15), distLens);
 }
 
 // ---- DP shortest-path parser ----
@@ -805,17 +824,18 @@ static void EmitBlock(BitWriter& w, const Parse& p, int s, int e, bool isFinal,
 
 
 // ---- Top level: optimal-parsing DEFLATE, full zlib stream ----
-static std::vector<uint8_t> DeflateOptimalNative(const uint8_t* data, size_t n, const Opts& opts) {
-  InitTables();
-  Matches m = FindMatches(data, n, opts);
-  CostModel model = FixedCostModel();
-  Parse parse = DpParseRange(data, m, model, 0, n);
+// One cost-model iteration basin: DP parse from `model0`, then refine the
+// model from the parse's frequencies until 2 stalls or `iterations`.
+static Parse IterateParse(const uint8_t* data, size_t n, const Matches& m,
+                          CostModel model0, int iterations) {
+  Parse parse = DpParseRange(data, m, model0, 0, n);
   Parse bestParse = parse;
   int bestBits = ExactParseBits(parse);
   int stall = 0;
-  for (int iter = 1; iter < opts.iterations; iter++) {
+  for (int iter = 1; iter < iterations; iter++) {
     Freqs f = RangeFreqs(parse, 0, parse.count);
-    model = CostModelFromLengths(HuffmanLengths(f.litFreq, 15), HuffmanLengths(f.distFreq, 15));
+    CostModel model = CostModelFromLengths(HuffmanLengths(f.litFreq, 15),
+                                           HuffmanLengths(f.distFreq, 15));
     parse = DpParseRange(data, m, model, 0, n);
     int b = ExactParseBits(parse);
     if (b < bestBits) {
@@ -826,7 +846,24 @@ static std::vector<uint8_t> DeflateOptimalNative(const uint8_t* data, size_t n, 
       break;
     }
   }
-  parse = bestParse;
+  return bestParse;
+}
+
+static std::vector<uint8_t> DeflateOptimalNative(const uint8_t* data, size_t n, const Opts& opts) {
+  InitTables();
+  Matches m = FindMatches(data, n, opts);
+  // Dual basin: fixed seed and Laplace seed; keep the minimum-bit parse.
+  // The Laplace basin only runs on streams > 1 MB: it never wins on small
+  // streams in practice (i001 0 B, i004 +2,122 B, i005 +3 B, i008 +22 B
+  // with full block-cost accounting) and its extra DP passes cost ~1-2 s
+  // per small image. Large streams are where it wins (i003 -2,878 B,
+  // i006 -9,652 B).
+  Parse parseA = IterateParse(data, n, m, FixedCostModel(), opts.iterations);
+  Parse parse = parseA;
+  if (n > 1000000) {
+    Parse parseB = IterateParse(data, n, m, LaplaceCostModel(data, n), opts.iterations);
+    if (ExactParseBits(parseB) < ExactParseBits(parseA)) parse = parseB;
+  }
   std::vector<std::pair<int, int>> blocks;
   if (opts.splitDepth > 0) blocks = SplitBlocks(parse, opts.splitDepth, opts.minSplit, opts.maxBlocks);
   else blocks.emplace_back(0, parse.count);
@@ -892,8 +929,7 @@ bool GetOptBool(napi_env env, napi_value opts, const char* name, bool def) {
   return out;
 }
 
-napi_value DeflateOptimal(napi_env env, napi_callback_info info) {
-  size_t argc = 2;
+napi_value DeflateOptimal(napi_env env, napi_callback_info info) {  size_t argc = 2;
   napi_value args[2];
   if (napi_get_cb_info(env, info, &argc, args, nullptr, nullptr) != napi_ok) return nullptr;
   if (argc < 1) return nullptr;
@@ -932,11 +968,77 @@ napi_value DeflateOptimal(napi_env env, napi_callback_info info) {
   return buf;
 }
 
+// Fast greedy LZ77 + fixed-Huffman bit-cost estimate of a filtered stream
+// (filter_engine.cc). Used to rank filter candidates without a full
+// optimal parse. Returns a number (estimated bits).
+napi_value EstimateCost(napi_env env, napi_callback_info info) {
+  size_t argc = 1;
+  napi_value args[1];
+  if (napi_get_cb_info(env, info, &argc, args, nullptr, nullptr) != napi_ok) return nullptr;
+  if (argc < 1) return nullptr;
+  napi_typedarray_type type;
+  size_t length = 0;
+  void* data = nullptr;
+  napi_value arraybuffer;
+  size_t byteOffset = 0;
+  if (napi_get_typedarray_info(env, args[0], &type, &length, &data, &arraybuffer, &byteOffset) != napi_ok) return nullptr;
+  if (type != napi_uint8_array || data == nullptr) return nullptr;
+  double bits = ::EstimateCost((const uint8_t*)data, length);
+  napi_value out;
+  if (napi_create_double(env, bits, &out) != napi_ok) return nullptr;
+  return out;
+}
+
+// Multi-scale + Viterbi filter candidates for an image's raw samples
+// (filter_engine.cc). Args: samples Buffer, width, height, bpp.
+// Returns an array of { name, stream: Buffer, estimate: number }.
+napi_value FilterCandidates(napi_env env, napi_callback_info info) {
+  size_t argc = 4;
+  napi_value args[4];
+  if (napi_get_cb_info(env, info, &argc, args, nullptr, nullptr) != napi_ok) return nullptr;
+  if (argc < 4) return nullptr;
+  napi_typedarray_type type;
+  size_t length = 0;
+  void* data = nullptr;
+  napi_value arraybuffer;
+  size_t byteOffset = 0;
+  if (napi_get_typedarray_info(env, args[0], &type, &length, &data, &arraybuffer, &byteOffset) != napi_ok) return nullptr;
+  if (type != napi_uint8_array || data == nullptr) return nullptr;
+  int32_t width = 0, height = 0, bpp = 0;
+  if (napi_get_value_int32(env, args[1], &width) != napi_ok) return nullptr;
+  if (napi_get_value_int32(env, args[2], &height) != napi_ok) return nullptr;
+  if (napi_get_value_int32(env, args[3], &bpp) != napi_ok) return nullptr;
+  if (width <= 0 || height <= 0 || bpp <= 0) return nullptr;
+  if (length < (size_t)width * (size_t)height * (size_t)bpp) return nullptr;
+  std::vector<FilterCandidate> cands = ::FilterCandidates((const uint8_t*)data, width, height, bpp);
+  napi_value arr;
+  if (napi_create_array_with_length(env, cands.size(), &arr) != napi_ok) return nullptr;
+  for (size_t i = 0; i < cands.size(); i++) {
+    napi_value obj, buf, name, est;
+    void* bufData = nullptr;
+    if (napi_create_buffer_copy(env, cands[i].stream.size(), cands[i].stream.data(), &bufData, &buf) != napi_ok) return nullptr;
+    if (napi_create_string_utf8(env, cands[i].name.c_str(), NAPI_AUTO_LENGTH, &name) != napi_ok) return nullptr;
+    if (napi_create_double(env, cands[i].estimateBits, &est) != napi_ok) return nullptr;
+    if (napi_create_object(env, &obj) != napi_ok) return nullptr;
+    if (napi_set_named_property(env, obj, "name", name) != napi_ok) return nullptr;
+    if (napi_set_named_property(env, obj, "stream", buf) != napi_ok) return nullptr;
+    if (napi_set_named_property(env, obj, "estimate", est) != napi_ok) return nullptr;
+    if (napi_set_element(env, arr, (uint32_t)i, obj) != napi_ok) return nullptr;
+  }
+  return arr;
+}
+
 } // namespace
 
 NAPI_MODULE_INIT() {
   napi_value fn;
   if (napi_create_function(env, "deflateOptimal", NAPI_AUTO_LENGTH, DeflateOptimal, nullptr, &fn) != napi_ok) return nullptr;
   if (napi_set_named_property(env, exports, "deflateOptimal", fn) != napi_ok) return nullptr;
+  napi_value fn2;
+  if (napi_create_function(env, "estimateCost", NAPI_AUTO_LENGTH, EstimateCost, nullptr, &fn2) != napi_ok) return nullptr;
+  if (napi_set_named_property(env, exports, "estimateCost", fn2) != napi_ok) return nullptr;
+  napi_value fn3;
+  if (napi_create_function(env, "filterCandidates", NAPI_AUTO_LENGTH, FilterCandidates, nullptr, &fn3) != napi_ok) return nullptr;
+  if (napi_set_named_property(env, exports, "filterCandidates", fn3) != napi_ok) return nullptr;
   return exports;
 }
