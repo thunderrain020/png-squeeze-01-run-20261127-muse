@@ -1,0 +1,84 @@
+// scripts/benchmark.ts — benchmark the compressor against a set (practice or
+// generated): per-image and total bytes, kit score, wall-clock, and the
+// per-form/per-choice screen table used for tuning.
+// Usage: node scripts/benchmark.ts <input-dir> <manifest.json> [out-dir]
+// Defaults: practice set, out to /tmp/bench-out.
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { deflateSync } from 'node:zlib';
+import { decodePng, encodePng } from '../src/png_io.ts';
+import { filterImage } from '../src/filters.ts';
+import { compressImage, DEFAULT_OPTS } from '../src/pipeline.ts';
+import { points } from '/home/hatch/workspace/makefun-auto/png-squeeze-01-run-20261127-kit/program/scorer/checker/check.mjs';
+
+const KIT = '/home/hatch/workspace/makefun-auto/png-squeeze-01-run-20261127-kit';
+const inputDir = process.argv[2] ?? join(KIT, 'practice', 'input');
+const manifestPath = process.argv[3] ?? join(KIT, 'practice', 'reference', 'manifest.json');
+const outDir = process.argv[4] ?? '/tmp/bench-out';
+
+interface Key {
+  width: number;
+  height: number;
+  theme: string;
+  floor_bytes: number;
+  target_bytes: number;
+  scale_bytes: number;
+}
+
+const manifest = JSON.parse(readFileSync(manifestPath, 'utf8')) as {
+  instances: Array<{ id: string; files: Array<{ name: string }>; key: Key }>;
+};
+
+const grouped = (n: number): string => String(n).replace(/\B(?=(\d{3})+(?!\d))/g, ',');
+
+let totalScore = 0;
+let totalBytes = 0;
+let totalScale = 0;
+let totalBaseline = 0;
+let totalZlib9 = 0;
+let totalMs = 0;
+
+console.log('id    theme  ct ord      filter   baseline    zlib9   V1(bytes)  score   ms');
+for (const inst of manifest.instances) {
+  const id = inst.id;
+  const key = inst.key;
+  const inputBytes = new Uint8Array(readFileSync(join(inputDir, id, 'image.png')));
+  const image = decodePng(inputBytes);
+  // House baseline: fixed Paeth on RGBA, zlib level 9, type 6.
+  const rawPaeth = filterImage(image.rgba, image.width, image.height, 4, 4);
+  const baselinePng = encodePng(image.width, image.height, { colourType: 6, plte: null, trns: null }, deflateSync(rawPaeth, { level: 9 }));
+  const t0 = performance.now();
+  const result = compressImage(image.rgba, image.width, image.height, DEFAULT_OPTS);
+  const t1 = performance.now();
+  const ms = t1 - t0;
+  // Exactness + kit score via the kit's own checker.
+  const files = { 'image.png': inputBytes };
+  const verdict = points(files, key, { 'image.png': result.png }) as { points: number; valid: boolean; detail: string };
+  if (!verdict.valid) throw new Error(`${id}: invalid output: ${verdict.detail}`);
+  const score = verdict.points;
+  mkdirSync(join(outDir, id), { recursive: true });
+  writeFileSync(join(outDir, id, 'image.png'), result.png);
+  totalScore += score;
+  totalBytes += result.bytes;
+  totalScale += key.scale_bytes;
+  totalBaseline += baselinePng.length;
+  totalZlib9 += result.zlib9PngBytes;
+  totalMs += ms;
+  console.log(
+    `${id} ${key.theme.padEnd(5)} ${String(result.colourType).padEnd(2)} ${result.order.padEnd(8)} ${result.filter.padEnd(7)} ` +
+      `${String(grouped(baselinePng.length)).padStart(9)} ${String(grouped(result.zlib9PngBytes)).padStart(8)} ` +
+      `${String(grouped(result.bytes)).padStart(9)} ${score.toFixed(1).padStart(7)} ${ms.toFixed(0).padStart(6)} ` +
+      `[${result.engine}]`,
+  );
+  // Tuning table: per-form/per-choice screen sizes (zlib-6 + chunk bytes).
+  const best = Math.min(...result.report.map((r) => r.screenBytes));
+  for (const r of result.report) {
+    const mark = r.screenBytes === best ? ' *' : '  ';
+    console.log(`      ${mark} ct${r.colourType} ${r.order.padEnd(8)} ${r.choice.padEnd(7)} screen ${grouped(r.screenBytes)}`);
+  }
+}
+
+const mean = totalScore / manifest.instances.length;
+const totalScoreOut = Math.floor(mean * 1000 + 0.5);
+console.log(`TOTAL  score ${totalScoreOut} (mean ${mean.toFixed(1)} pts/inst)  bytes ${grouped(totalBytes)}  scale ${grouped(totalScale)} (${(100 * totalBytes / totalScale).toFixed(1)}% of scale)`);
+console.log(`       baseline ${grouped(totalBaseline)}  zlib9 ${grouped(totalZlib9)}  runtime ${(totalMs / 1000).toFixed(1)}s`);
