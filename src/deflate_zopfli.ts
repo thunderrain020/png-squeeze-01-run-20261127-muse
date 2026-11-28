@@ -911,6 +911,8 @@ interface NativeAddon {
   deflateOptimal: (data: Uint8Array, opts: OptimalOpts) => Uint8Array | null;
   bandRefine?: (samples: Uint8Array, width: number, height: number, bpp: number, initFilters: Uint8Array, level?: number) => Uint8Array | null;
   screenCandidates?: (samples: Uint8Array, width: number, height: number, bpp: number, switchPenaltyBits?: number, trimmed?: boolean) => Array<{ name: string; stream: Uint8Array; zlib6Bytes: number }> | null;
+  recombineStreams?: (plans: Uint8Array[], bandH: number, rowBytes: number) => { stream: Uint8Array; choices: number[] } | null;
+  recombineLarge?: (samples: Uint8Array, width: number, height: number, bpp: number, bandH: number) => { stream: Uint8Array; choices: number[] } | null;
 }
 
 let nativeAddon: NativeAddon | null = null;
@@ -1043,6 +1045,43 @@ export function screenCandidatesNative(samples: Uint8Array, width: number, heigh
   }
 }
 
+/**
+ * V9 band recombination (native): splice the per-band token-cost winner
+ * out of `plans` (all the same length, rowBytes+1 stride) into one
+ * stream. Returns { stream, choices } (choices = winning plan index
+ * per band) or null if the addon lacks it. Deterministic: fixed band
+ * grid, ties keep the lowest plan index.
+ */
+export function recombineStreamsNative(plans: Uint8Array[], bandH: number, rowBytes: number): { stream: Uint8Array; choices: number[] } | null {
+  const addon = loadNative();
+  if (addon === null || typeof addon.recombineStreams !== 'function') return null;
+  try {
+    const out = addon.recombineStreams(plans, bandH, rowBytes);
+    if (out === null || !(out.stream instanceof Uint8Array) || !Array.isArray(out.choices)) return null;
+    return out;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * V9 large-form recombination (native): trimmed 4-plan pool
+ * (const-0, const-4, banded16-fwd, banded8-fwd) recombined per bandH
+ * rows, for forms the 150k screen skip excludes. Returns
+ * { stream, choices } or null if the addon lacks it.
+ */
+export function recombineLargeNative(samples: Uint8Array, width: number, height: number, bpp: number, bandH: number): { stream: Uint8Array; choices: number[] } | null {
+  const addon = loadNative();
+  if (addon === null || typeof addon.recombineLarge !== 'function') return null;
+  try {
+    const out = addon.recombineLarge(samples, width, height, bpp, bandH);
+    if (out === null || !(out.stream instanceof Uint8Array) || !Array.isArray(out.choices)) return null;
+    return out;
+  } catch {
+    return null;
+  }
+}
+
 export interface OptimalOpts {
   maxChain: number;
   goodLen: number;
@@ -1083,6 +1122,20 @@ export interface OptimalOpts {
   /** V8 (native only): bytes per pixel of the filtered stream, for the
       dual-stride bpp probe in the root-inserting BT3 finder. */
   bpp?: number;
+  /** V9 (native only): Hybrid BT4+HC3+streak finder — root-inserting
+      4-byte BST for long matches, recency-first 3-byte chain for short
+      matches, 258-streak fast path, Pareto milestone filter. */
+  hybrid?: boolean;
+  /** V9 (native only): HC3 chain walk cap (16). */
+  hc3Steps?: number;
+  /** V9 (native only): HC3 hash bits (17). */
+  hc3Bits?: number;
+  /** V9 (native only): BT4 descent step cap (96). */
+  bt4Steps?: number;
+  /** V9 (native only): BT4 hash bits (17). */
+  bt4Bits?: number;
+  /** V9 (native only): 258-streak fast path skips HC3/BT4 descent in runs. */
+  hybridStreak?: boolean;
   /** V8 (native only): cost-model seed basins run by ComputeParse
       (bit 0 = fixed, bit 1 = Laplace, bit 2 = greedy-seed). Default 3. */
   basinMask?: number;

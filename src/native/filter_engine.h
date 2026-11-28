@@ -46,6 +46,23 @@ std::vector<ScreenCandidate> ScreenCandidates(const uint8_t* samples, int width,
 // Fast proxy for the optimal-parse cost; used to RANK candidate streams.
 double EstimateCost(const uint8_t* data, size_t n);
 
+// Band recombination over pre-built candidate streams: per bandH-row
+// band, the lowest token-distribution bit-cost plan wins (StripScorer
+// with the rolling 32 KiB of already-chosen bytes as history).
+// Deterministic: fixed band grid, ties keep the lowest plan index.
+struct RecombineResult {
+  std::vector<uint8_t> stream;  // recombined filtered stream
+  std::vector<int> choices;     // winning plan index per band
+};
+
+RecombineResult RecombineStreams(const std::vector<std::vector<uint8_t>>& plans,
+                                 int height, int stride, int bandH);
+
+// Lightweight recombination for large forms: trimmed 4-plan pool
+// (const-0, const-4, banded16-fwd, banded8-fwd), recombined per bandH.
+RecombineResult RecombineLargePlans(const uint8_t* samples, int width,
+                                    int height, int bpp, int bandH);
+
 // Generate Viterbi + multi-scale filter candidates for one image's raw
 // samples (unfiltered, bpp bytes per pixel, row-major, no filter bytes).
 // Returns the new candidates (Viterbi, multi-scale fwd/bwd H=4/8/16) with

@@ -6,7 +6,7 @@ import { formsOf } from './color_reduce.ts';
 import type { Form } from './color_reduce.ts';
 import { filterImage } from './filters.ts';
 import type { FilterChoice } from './filters.ts';
-import { compressDeflate, deflateNative, deflateZlibBest, screenCandidatesNative, NATIVE_OPTS_TOURNAMENT } from './deflate_zopfli.ts';
+import { compressDeflate, deflateNative, deflateZlibBest, screenCandidatesNative, recombineStreamsNative, recombineLargeNative, NATIVE_OPTS_TOURNAMENT } from './deflate_zopfli.ts';
 import type { CompressResult } from './deflate_zopfli.ts';
 import { encodePng } from './png_io.ts';
 
@@ -27,6 +27,21 @@ export interface PipelineOpts {
   /** Skip the native screen for a form whose cheap-screen best exceeds
       this many bytes (V7: 150,000). Infinity removes the skip. */
   nativeScreenSkipBytes: number;
+  /** V9: run 16-row token-distribution band recombination per screened
+      form (Top-4 distinct screen plans + tok5 + const-0..4). The
+      recombined stream competes in the pool on its zlib-6 screen bytes.
+      ON in the ship config (measured practice -95 B, fresh -105 B). */
+  recombine: boolean;
+  /** Band height in rows for the recombination (16 or 8). */
+  recombineBandH: number;
+  /** V9 §3: run 16-row palette filter recombination over {0,1,2,4} on
+      each palette form (bpp=1). Filter 0 stays in the pool as the
+      fallback. ON in the ship config (measured practice 0, fresh -125 B). */
+  paletteRecombine: boolean;
+  /** V9 §2.3: run the trimmed 4-plan large recombination for forms the
+      150k skip excludes (independent of `recombine`). OFF: its wins
+      never survive the pool, so it changes nothing. */
+  recombineLarge: boolean;
 }
 
 export const DEFAULT_OPTS: PipelineOpts = {
@@ -52,6 +67,20 @@ export const DEFAULT_OPTS: PipelineOpts = {
   tournamentWindow: 2000,
   tournamentTop: 4,
   nativeScreenSkipBytes: 150000,
+  // V9 ship decision (measured 2026-11-28, pipeline benchmark):
+  // recombine ON (practice -95 B, fresh -105 B; the pool's zlib-6
+  // competition filters the images where it loses under DEFLATE, so
+  // only winning recombined streams ship) and paletteRecombine ON
+  // (practice 0, fresh -125 B). The large guard stays OFF (its wins
+  // never survive the pool). tok5 is UNTRIMMED ONLY: it wins a screen
+  // (practice i007, -109 B) but costs ~4 s/set, and the ship config's
+  // runtime (55.9 s practice / 60.1 s fresh on main.ts with tok5 in)
+  // leaves no margin against the 60 s cap — the 4 s buys more safety
+  // than the 109 B buys score.
+  recombine: true,
+  recombineBandH: 16,
+  paletteRecombine: true,
+  recombineLarge: false,
 };
 
 export interface ImageResult {
@@ -143,17 +172,96 @@ export function compressImage(rgba: Uint8Array, width: number, height: number, o
   // form's cheap-screen best exceeds the threshold (see the header comment).
   const NATIVE_SCREEN_SKIP_BYTES = opts.nativeScreenSkipBytes;
   let screenReport: ImageResult['screenReport'] = [];
+  const formCands = new Map<Form, Array<{ name: string; stream: Uint8Array; zlib6Bytes: number }>>();
   for (const form of forms) {
     if (form.colourType === 3 || form.bpp < 3) continue;
     if ((cheapBest.get(form) ?? Infinity) > NATIVE_SCREEN_SKIP_BYTES) continue;
     const cands = screenCandidatesNative(form.samples, width, height, form.bpp, 16, true);
     if (cands === null) continue;
+    formCands.set(form, cands);
     const sorted = [...cands].sort((a, b) => a.zlib6Bytes - b.zlib6Bytes);
     for (const c of sorted.slice(0, 8)) {
       screenReport.push({ name: `ct${form.colourType}/${form.order}:${c.name}`, zlib6Bytes: c.zlib6Bytes + form.chunkBytes });
     }
     for (const c of cands) {
       pool.push({ form, stream: c.stream, name: c.name, screenBytes: c.zlib6Bytes + form.chunkBytes });
+    }
+  }
+  // V9 recombination (opt-in via PipelineOpts.recombine): per screened
+  // form, splice the per-band token-cost winner out of the Top-4
+  // distinct screen plans (+ tok5 if absent, + const-0..4 overrides)
+  // and add the recombined stream to the pool; for large forms the
+  // 150k skip excludes, run the trimmed 4-plan large recombination.
+  // The recombined stream competes in the pool on its zlib-6 screen
+  // bytes like every other candidate.
+  if (opts.recombine || opts.recombineLarge) {
+    const hashStream = (s: Uint8Array): number => {
+      let h = 0x811c9dc5;
+      for (let i = 0; i < s.length; i++) {
+        h ^= s[i];
+        h = Math.imul(h, 0x01000193) >>> 0;
+      }
+      return h;
+    };
+    const bandH = opts.recombineBandH;
+    for (const form of forms) {
+      if (form.colourType === 3 || form.bpp < 3) continue;
+      const cands = formCands.get(form);
+      if (opts.recombine && cands !== undefined && cands.length >= 2) {
+        const sorted = [...cands].sort((a, b) => a.zlib6Bytes - b.zlib6Bytes);
+        const seen = new Set<number>();
+        const plans: Uint8Array[] = [];
+        const take = (stream: Uint8Array): void => {
+          const k = hashStream(stream);
+          if (seen.has(k)) return;
+          seen.add(k);
+          plans.push(stream);
+        };
+        for (const c of sorted) {
+          if (plans.length >= 4) break;
+          take(c.stream);
+        }
+        const tok5 = cands.find((c) => c.name === 'tok5');
+        if (tok5 !== undefined) take(tok5.stream);
+        for (let f = 0; f < 5; f++) {
+          take(filterImage(form.samples, width, height, form.bpp, f));
+        }
+        if (plans.length >= 2) {
+          const rec = recombineStreamsNative(plans, bandH, width * form.bpp);
+          if (rec !== null) {
+            const screenBytes = deflateSync(rec.stream, { level: opts.screenLevel, memLevel: 8 }).length + form.chunkBytes;
+            pool.push({ form, stream: rec.stream, name: `recomb${bandH}`, screenBytes });
+            screenReport.push({ name: `ct${form.colourType}/${form.order}:recomb${bandH}`, zlib6Bytes: screenBytes });
+          }
+        }
+      } else if (opts.recombineLarge && (cheapBest.get(form) ?? Infinity) > NATIVE_SCREEN_SKIP_BYTES) {
+        const rec = recombineLargeNative(form.samples, width, height, form.bpp, bandH);
+        if (rec !== null) {
+          const screenBytes = deflateSync(rec.stream, { level: opts.screenLevel, memLevel: 8 }).length + form.chunkBytes;
+          pool.push({ form, stream: rec.stream, name: `recombL${bandH}`, screenBytes });
+          screenReport.push({ name: `ct${form.colourType}/${form.order}:recombL${bandH}`, zlib6Bytes: screenBytes });
+        }
+      }
+    }
+  }
+  // V9 palette recombination (opt-in via PipelineOpts.paletteRecombine):
+  // for each palette form, recombine its const-0/1/2/4 filter streams
+  // per bandH rows (bpp=1) and add the recombined stream to the pool.
+  // Filter 0 stays in the pool as the fallback.
+  if (opts.paletteRecombine) {
+    const bandH = opts.recombineBandH;
+    for (const form of forms) {
+      if (form.colourType !== 3) continue;
+      const plans: Uint8Array[] = [];
+      for (const f of [0, 1, 2, 4]) {
+        plans.push(filterImage(form.samples, width, height, form.bpp, f));
+      }
+      const rec = recombineStreamsNative(plans, bandH, width * form.bpp);
+      if (rec !== null) {
+        const screenBytes = deflateSync(rec.stream, { level: opts.screenLevel, memLevel: 8 }).length + form.chunkBytes;
+        pool.push({ form, stream: rec.stream, name: `palrecomb${bandH}`, screenBytes });
+        screenReport.push({ name: `ct3/${form.order}:palrecomb${bandH}`, zlib6Bytes: screenBytes });
+      }
     }
   }
   // Rank by screen bytes; the winner is the single best distinct stream.

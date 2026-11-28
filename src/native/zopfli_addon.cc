@@ -424,6 +424,19 @@ struct Opts {
   int bpp = 4;
   /** V8: descent step cap in the root-inserting BT3 finder (48). */
   int bt3Steps = 48;
+  /** V9: Hybrid BT4+HC3+streak finder instead of chain/BT3 (see
+      FindMatchesHybrid). */
+  bool hybrid = false;
+  /** V9: HC3 recency-first 3-byte chain walk cap (16). */
+  int hc3Steps = 16;
+  /** V9: HC3 hash bits (17). */
+  int hc3Bits = 17;
+  /** V9: BT4 root-inserting 4-byte BST descent step cap (96). */
+  int bt4Steps = 96;
+  /** V9: BT4 hash bits (17). */
+  int bt4Bits = 17;
+  /** V9: 258-streak fast path skips HC3/BT4 descent inside runs. */
+  bool hybridStreak = true;
   /** V8: which cost-model seed basins ComputeParse runs (bit 0 = fixed,
       bit 1 = Laplace, bit 2 = greedy-seed). Default 3 (fixed + Laplace).
       The minimum-bit parse across enabled basins is kept. */
@@ -915,6 +928,274 @@ static Matches FindMatchesBt3Root(const uint8_t* data, size_t n, const Opts& o) 
       prevBpp[i] = headBpp[h2];
       headBpp[h2] = (int32_t)i;
     }
+    int nm = BuildMilestones(cLen, cDist, nc, &m.milLen[i * kMilPerPos],
+                             &m.milDist[i * kMilPerPos]);
+    m.nMil[i] = (uint8_t)nm;
+  }
+  return m;
+}
+
+// ---- Hybrid BT4 + HC3 + 258-streak + Prefix-Dominance finder (V9) ----
+// Three sources feed one Pareto (prefix-dominance) milestone list per
+// position, then BuildMilestones keeps only non-dominated (len, dist)
+// pairs (dist strictly increasing with len):
+//  (1) HC3: recency-first 3-byte hash chain (hc3Steps links) — guarantees
+//      the closest len-3 matches are present even when the tree descent
+//      never visits them (the V8 Bt3Zip failure mode: suffix-order
+//      descent is recency-blind, so a short+close match hides behind a
+//      long+far one). The HC3 walk is recency-ordered, so its candidates
+//      are collected improving-only (first visit to a length band is the
+//      closest position for it — the same rule as the chain finder).
+//  (2) BT4: root-inserting 4-byte BST over the 32 KiB window
+//      (bt4Steps descent steps, same split/insert as Bt3Zip). 4-byte
+//      buckets are far less degenerate than 3-byte buckets on repetitive
+//      screenshots, so the descent reaches long matches in O(log n)
+//      steps instead of the chain's 1024-link walk. Every descent node
+//      with len >= 3 is collected (first-come, per-source cap).
+//  (3) 258-streak fast path + dual-stride bpp probe/chain (kept from V8):
+//      a run's best match is at distance 1; when the run continues
+//      (same[i] >= 3 and same[i-1] >= 3, or same[i-bpp] >= 3) the
+//      run candidate dominates and the HC3/BT4 descent is skipped for
+//      this position (insertion still happens, so later positions keep
+//      the run in every structure). hybridStreak = 0 disables the skip.
+// Deterministic: fixed step caps, fixed tie-breaking (same as Bt3Zip).
+static Matches FindMatchesHybrid(const uint8_t* data, size_t n, const Opts& o) {
+  const int hashMask3 = (1 << o.hc3Bits) - 1;
+  const int hashSize4 = 1 << o.bt4Bits;
+  const int hashMask4 = hashSize4 - 1;
+  auto hash3At = [&](size_t i) -> int {
+    return ((data[i] << 10) ^ (data[i + 1] << 5) ^ data[i + 2]) & hashMask3;
+  };
+  auto hash4At = [&](size_t i) -> int {
+    uint8_t b3 = i + 3 < n ? data[i + 3] : 0;
+    return ((data[i] << 12) ^ (data[i + 1] << 8) ^ (data[i + 2] << 4) ^ b3) & hashMask4;
+  };
+  const int bpp = o.bpp >= 1 ? o.bpp : 4;
+  auto hashBppAt = [&](size_t i) -> int {
+    uint8_t b1 = i + (size_t)bpp < n ? data[i + bpp] : 0;
+    uint8_t b2 = i + 2 * (size_t)bpp < n ? data[i + 2 * bpp] : 0;
+    return ((data[i] << 10) ^ (b1 << 5) ^ b2) & hashMask3;
+  };
+  const int kRingBits = 15;
+  const int kRingSize = 1 << kRingBits;
+  const int kRingMask = kRingSize - 1;
+  auto pidx = [&](size_t p) -> size_t { return o.ringPrev ? (p & (size_t)kRingMask) : p; };
+  const size_t prevSize = o.ringPrev ? (size_t)kRingSize : n;
+  std::vector<int32_t> head3(1 << o.hc3Bits, -1);
+  std::vector<int32_t> prev3(prevSize, -1);
+  std::vector<int32_t> head4(hashSize4, -1);
+  std::vector<int32_t> left(n, -1), right(n, -1);
+  std::vector<int32_t> head2;
+  std::vector<int32_t> prev2;
+  if (o.head2) {
+    head2.assign(1 << o.hashBits, -1);
+    prev2.assign(prevSize, -1);
+  }
+  std::vector<int32_t> headBpp;
+  std::vector<int32_t> prevBpp;
+  if (bpp >= 3) {
+    headBpp.assign(1 << o.hc3Bits, -1);
+    prevBpp.assign(prevSize, -1);
+  }
+  std::vector<uint16_t> same(n + 1, 0);
+  for (size_t ii = n; ii-- > 0;) {
+    size_t i = ii;
+    same[i] = (i + 1 < n && data[i] == data[i + 1])
+        ? (uint16_t)std::min<int>(same[i + 1] + 1, 258)
+        : 1;
+  }
+  const int kHc3Steps = o.hc3Steps > 0 ? o.hc3Steps : 16;
+  const int kBt4Steps = o.bt4Steps > 0 ? o.bt4Steps : 96;
+  const int kBppChain = 8;
+  const int kBt4Cap = 48;   // per-source candidate caps (total <= 82)
+  const int kHc3Cap = 24;
+  Matches m;
+  m.milLen.assign(n * kMilPerPos, 0);
+  m.milDist.assign(n * kMilPerPos, 0);
+  m.nMil.assign(n, 0);
+  int cLen[64];
+  int cDist[64];
+  for (size_t i = 0; i + 2 < n; i++) {
+    int maxLen = (int)std::min<size_t>(258, n - i);
+    int nc = 0;
+    // A run's best match is at distance 1; record it directly (only
+    // valid when the run continues backward: at a run start the
+    // distance-1 "match" would reference a different byte).
+    const bool inRun = same[i] >= 3 && i > 0 && data[i - 1] == data[i];
+    if (inRun) {
+      cLen[nc] = std::min<int>(same[i], maxLen);
+      cDist[nc] = 1;
+      nc++;
+    }
+    // 258-streak fast path: inside a continuing run the dist-1 match
+    // dominates, so skip the HC3/BT4 descent for this position.
+    const bool streakSkip =
+        o.hybridStreak && same[i] >= 3 &&
+        ((i > 0 && same[i - 1] >= 3) ||
+         (bpp >= 3 && i >= (size_t)bpp && same[i - (size_t)bpp] >= 3));
+    if (!streakSkip) {
+      // Dual-stride direct probe: the previous pixel's bytes.
+      if (bpp >= 3 && i >= (size_t)bpp) {
+        int len = ExtendMatch(data, i - (size_t)bpp, i, 0, maxLen);
+        if (len >= 3 && nc < 64) {
+          cLen[nc] = len;
+          cDist[nc] = bpp;
+          nc++;
+        }
+      }
+      // Dual-stride hash chain: positions sharing the bpp-stride 3-gram.
+      if (bpp >= 3) {
+        int32_t j = headBpp[hashBppAt(i)];
+        int steps2 = 0;
+        while (j >= 0 && steps2 < kBppChain) {
+          int dist = (int)i - (int)j;
+          if (dist > 32768) break;
+          int len = ExtendMatch(data, (size_t)j, i, 0, maxLen);
+          if (len >= 3 && nc < 64) {
+            cLen[nc] = len;
+            cDist[nc] = dist;
+            nc++;
+          }
+          if (len >= maxLen) break;
+          j = prevBpp[pidx((size_t)j)];
+          steps2++;
+        }
+      }
+      // HC3: recency-first 3-byte chain, improving-only (the walk is
+      // recency-ordered, so the first visit to a length band is the
+      // closest position for it).
+      {
+        int32_t j = head3[hash3At(i)];
+        int steps3 = 0;
+        int bl3 = 0;
+        int nHc3 = 0;
+        while (j >= 0 && steps3 < kHc3Steps && nHc3 < kHc3Cap) {
+          int dist = (int)i - (int)j;
+          if (dist > 32768) break;
+          int len = ExtendMatch(data, (size_t)j, i, 0, maxLen);
+          if (len >= 3 && len > bl3 && nc < 64) {
+            cLen[nc] = len;
+            cDist[nc] = dist;
+            nc++;
+            nHc3++;
+            bl3 = len;
+          }
+          if (len >= maxLen) break;
+          j = prev3[pidx((size_t)j)];
+          steps3++;
+        }
+      }
+    }
+    // BT4: root-inserting descent + split (same split as Bt3Zip, but
+    // keyed on the 4-byte hash). Every descent node with len >= 3 is
+    // collected, first-come, up to the per-source cap. The descent
+    // ALWAYS runs: it is the insertion (split), so skipping it would
+    // drop the old tree. Inside a streak the step cap is 8 — the run
+    // candidate already dominates, and the short descent still sees the
+    // most recent nodes while keeping the tree valid.
+    {
+      const int stepsCap = streakSkip ? 8 : kBt4Steps;
+      int32_t* ptr0 = &left[i];
+      int32_t* ptr1 = &right[i];
+      int32_t node = head4[hash4At(i)];
+      int steps = 0;
+      int nBt4 = 0;
+      while (node >= 0 && steps < stepsCap) {
+        int dist = (int)i - (int)node;
+        int len = ExtendMatch(data, (size_t)node, i, 0, maxLen);
+        if (len >= 3 && dist <= 32768 && nBt4 < kBt4Cap && nc < 64) {
+          cLen[nc] = len;
+          cDist[nc] = dist;
+          nc++;
+          nBt4++;
+        }
+        steps++;
+        if (len >= maxLen) {
+          if (i + (size_t)len >= n) {
+            *ptr1 = node;
+            ptr1 = &left[node];
+            node = left[node];
+          } else {
+            *ptr0 = node;
+            ptr0 = &right[node];
+            node = right[node];
+          }
+          break;
+        } else if (data[i + (size_t)len] < data[(size_t)node + len]) {
+          *ptr1 = node;
+          ptr1 = &left[node];
+          node = left[node];
+        } else {
+          *ptr0 = node;
+          ptr0 = &right[node];
+          node = right[node];
+        }
+      }
+      if (node >= 0) {
+        int len = ExtendMatch(data, (size_t)node, i, 0, maxLen);
+        bool iSmaller;
+        if (len >= maxLen) {
+          iSmaller = (i + (size_t)len >= n);
+        } else {
+          iSmaller = data[i + (size_t)len] < data[(size_t)node + len];
+        }
+        if (iSmaller) {
+          *ptr1 = node;
+        } else {
+          *ptr0 = node;
+        }
+      }
+      *ptr0 = -1;
+      *ptr1 = -1;
+      head4[hash4At(i)] = (int32_t)i;
+    }
+    // Second chain (head2): once the best collected match already
+    // covers the whole run at this position, positions sharing the
+    // run-length bucket may hold longer matches the other sources
+    // missed. Same rule as the chain finder. Skipped inside a streak
+    // (the run candidate dominates there).
+    if (!streakSkip && o.head2) {
+      int bl = 0;
+      for (int k = 0; k < nc; k++) if (cLen[k] > bl) bl = cLen[k];
+      if (bl >= same[i]) {
+        int h2 = (((same[i] - 3) & 255) ^ hash3At(i)) & hashMask3;
+        int32_t j = head2[h2];
+        int steps2 = 0;
+        while (j >= 0 && steps2 < 32) {
+          int dist = (int)i - (int)j;
+          if (dist > 32768) break;
+          int len = ExtendMatch(data, (size_t)j, i, 0, maxLen);
+          if (len >= 3 && len > bl && nc < 64) {
+            cLen[nc] = len;
+            cDist[nc] = dist;
+            nc++;
+            bl = len;
+          }
+          if (len >= maxLen) break;
+          j = prev2[pidx((size_t)j)];
+          steps2++;
+        }
+      }
+    }
+    // Insert i into every structure (after the search, so each holds
+    // positions < i only).
+    {
+      int h3 = hash3At(i);
+      prev3[pidx(i)] = head3[h3];
+      head3[h3] = (int32_t)i;
+    }
+    if (o.head2) {
+      int h2 = (((same[i] - 3) & 255) ^ hash3At(i)) & hashMask3;
+      prev2[pidx(i)] = head2[h2];
+      head2[h2] = (int32_t)i;
+    }
+    if (bpp >= 3) {
+      int h2 = hashBppAt(i);
+      prevBpp[pidx(i)] = headBpp[h2];
+      headBpp[h2] = (int32_t)i;
+    }
+    // BT4 insertion happens inside the descent above (head4 set there);
+    // the descent always runs, so every position is inserted.
     int nm = BuildMilestones(cLen, cDist, nc, &m.milLen[i * kMilPerPos],
                              &m.milDist[i * kMilPerPos]);
     m.nMil[i] = (uint8_t)nm;
@@ -2007,7 +2288,8 @@ static bool ComputeParse(const uint8_t* data, size_t n, const Opts& opts,
                          std::vector<std::pair<int, int>>& finalBlocks) {
   InitTables();
   g_usePackageMerge = opts.packageMerge;
-  Matches m = opts.bt3root ? FindMatchesBt3Root(data, n, opts)
+  Matches m = opts.hybrid ? FindMatchesHybrid(data, n, opts)
+              : opts.bt3root ? FindMatchesBt3Root(data, n, opts)
               : opts.bt3 ? FindMatchesBT3(data, n, opts)
                          : FindMatches(data, n, opts);
   // Basins: fixed seed and Laplace seed; keep the minimum-bit parse.
@@ -2103,6 +2385,101 @@ static std::vector<uint8_t> DeflateOptimalNative(const uint8_t* data, size_t n, 
   return w.buf;
 }
 
+// Band recombination over pre-built candidate streams (filter_engine.cc).
+// Args: Array of Buffers (plans, all the same length), bandH int,
+// rowBytes int. Returns { stream: Buffer, choices: Array<int> }.
+napi_value RecombineStreams(napi_env env, napi_callback_info info) {
+  size_t argc = 3;
+  napi_value args[3];
+  if (napi_get_cb_info(env, info, &argc, args, nullptr, nullptr) != napi_ok) return nullptr;
+  if (argc < 3) return nullptr;
+  bool isArray = false;
+  if (napi_is_array(env, args[0], &isArray) != napi_ok || !isArray) return nullptr;
+  uint32_t nPlans = 0;
+  if (napi_get_array_length(env, args[0], &nPlans) != napi_ok || nPlans == 0) return nullptr;
+  int32_t bandH = 0, rowBytes = 0;
+  if (napi_get_value_int32(env, args[1], &bandH) != napi_ok) return nullptr;
+  if (napi_get_value_int32(env, args[2], &rowBytes) != napi_ok) return nullptr;
+  if (bandH <= 0 || rowBytes <= 0) return nullptr;
+  std::vector<std::vector<uint8_t>> plans;
+  plans.reserve(nPlans);
+  size_t stride = (size_t)rowBytes + 1;
+  size_t expectLen = 0;
+  for (uint32_t k = 0; k < nPlans; k++) {
+    napi_value el;
+    if (napi_get_element(env, args[0], k, &el) != napi_ok) return nullptr;
+    napi_typedarray_type type;
+    size_t length = 0;
+    void* data = nullptr;
+    napi_value ab;
+    size_t bo = 0;
+    if (napi_get_typedarray_info(env, el, &type, &length, &data, &ab, &bo) != napi_ok) return nullptr;
+    if (type != napi_uint8_array || data == nullptr) return nullptr;
+    if (k == 0) {
+      if (length % stride != 0) return nullptr;
+      expectLen = length;
+    } else if (length != expectLen) {
+      return nullptr;
+    }
+    plans.emplace_back((const uint8_t*)data, (const uint8_t*)data + length);
+  }
+  int height = (int)(expectLen / stride);
+  RecombineResult res = ::RecombineStreams(plans, height, (int)stride, (int)bandH);
+  if (res.stream.empty()) return nullptr;
+  napi_value obj, buf, choicesArr;
+  void* bufData = nullptr;
+  if (napi_create_buffer_copy(env, res.stream.size(), res.stream.data(), &bufData, &buf) != napi_ok) return nullptr;
+  if (napi_create_array_with_length(env, res.choices.size(), &choicesArr) != napi_ok) return nullptr;
+  for (size_t k = 0; k < res.choices.size(); k++) {
+    napi_value v;
+    if (napi_create_int32(env, res.choices[k], &v) != napi_ok) return nullptr;
+    if (napi_set_element(env, choicesArr, (uint32_t)k, v) != napi_ok) return nullptr;
+  }
+  if (napi_create_object(env, &obj) != napi_ok) return nullptr;
+  if (napi_set_named_property(env, obj, "stream", buf) != napi_ok) return nullptr;
+  if (napi_set_named_property(env, obj, "choices", choicesArr) != napi_ok) return nullptr;
+  return obj;
+}
+
+// Lightweight large-form recombination (filter_engine.cc).
+// Args: samples Buffer, width, height, bpp, bandH int.
+// Returns { stream: Buffer, choices: Array<int> }.
+napi_value RecombineLarge(napi_env env, napi_callback_info info) {
+  size_t argc = 5;
+  napi_value args[5];
+  if (napi_get_cb_info(env, info, &argc, args, nullptr, nullptr) != napi_ok) return nullptr;
+  if (argc < 5) return nullptr;
+  napi_typedarray_type type;
+  size_t length = 0;
+  void* data = nullptr;
+  napi_value arraybuffer;
+  size_t byteOffset = 0;
+  if (napi_get_typedarray_info(env, args[0], &type, &length, &data, &arraybuffer, &byteOffset) != napi_ok) return nullptr;
+  if (type != napi_uint8_array || data == nullptr) return nullptr;
+  int32_t width = 0, height = 0, bpp = 0, bandH = 0;
+  if (napi_get_value_int32(env, args[1], &width) != napi_ok) return nullptr;
+  if (napi_get_value_int32(env, args[2], &height) != napi_ok) return nullptr;
+  if (napi_get_value_int32(env, args[3], &bpp) != napi_ok) return nullptr;
+  if (napi_get_value_int32(env, args[4], &bandH) != napi_ok) return nullptr;
+  if (width <= 0 || height <= 0 || bpp <= 0 || bandH <= 0) return nullptr;
+  if (length < (size_t)width * (size_t)height * (size_t)bpp) return nullptr;
+  RecombineResult res = ::RecombineLargePlans((const uint8_t*)data, width, height, bpp, (int)bandH);
+  if (res.stream.empty()) return nullptr;
+  napi_value obj, buf, choicesArr;
+  void* bufData = nullptr;
+  if (napi_create_buffer_copy(env, res.stream.size(), res.stream.data(), &bufData, &buf) != napi_ok) return nullptr;
+  if (napi_create_array_with_length(env, res.choices.size(), &choicesArr) != napi_ok) return nullptr;
+  for (size_t k = 0; k < res.choices.size(); k++) {
+    napi_value v;
+    if (napi_create_int32(env, res.choices[k], &v) != napi_ok) return nullptr;
+    if (napi_set_element(env, choicesArr, (uint32_t)k, v) != napi_ok) return nullptr;
+  }
+  if (napi_create_object(env, &obj) != napi_ok) return nullptr;
+  if (napi_set_named_property(env, obj, "stream", buf) != napi_ok) return nullptr;
+  if (napi_set_named_property(env, obj, "choices", choicesArr) != napi_ok) return nullptr;
+  return obj;
+}
+
 } // namespace
 
 // ---- N-API glue ----
@@ -2168,6 +2545,12 @@ napi_value DeflateOptimal(napi_env env, napi_callback_info info) {  size_t argc 
       o.bt3StopDist = GetOptBool(env, args[1], "bt3StopDist", o.bt3StopDist);
       o.bpp = GetOptInt(env, args[1], "bpp", o.bpp);
       o.bt3Steps = GetOptInt(env, args[1], "bt3Steps", o.bt3Steps);
+      o.hybrid = GetOptBool(env, args[1], "hybrid", o.hybrid);
+      o.hc3Steps = GetOptInt(env, args[1], "hc3Steps", o.hc3Steps);
+      o.hc3Bits = GetOptInt(env, args[1], "hc3Bits", o.hc3Bits);
+      o.bt4Steps = GetOptInt(env, args[1], "bt4Steps", o.bt4Steps);
+      o.bt4Bits = GetOptInt(env, args[1], "bt4Bits", o.bt4Bits);
+      o.hybridStreak = GetOptBool(env, args[1], "hybridStreak", o.hybridStreak);
       o.basinMask = GetOptInt(env, args[1], "basinMask", o.basinMask);
       o.polishBlocks = GetOptBool(env, args[1], "polishBlocks", o.polishBlocks);
     }
@@ -2228,6 +2611,12 @@ napi_value DebugParse(napi_env env, napi_callback_info info) {
       o.bt3StopDist = GetOptBool(env, args[1], "bt3StopDist", o.bt3StopDist);
       o.bpp = GetOptInt(env, args[1], "bpp", o.bpp);
       o.bt3Steps = GetOptInt(env, args[1], "bt3Steps", o.bt3Steps);
+      o.hybrid = GetOptBool(env, args[1], "hybrid", o.hybrid);
+      o.hc3Steps = GetOptInt(env, args[1], "hc3Steps", o.hc3Steps);
+      o.hc3Bits = GetOptInt(env, args[1], "hc3Bits", o.hc3Bits);
+      o.bt4Steps = GetOptInt(env, args[1], "bt4Steps", o.bt4Steps);
+      o.bt4Bits = GetOptInt(env, args[1], "bt4Bits", o.bt4Bits);
+      o.hybridStreak = GetOptBool(env, args[1], "hybridStreak", o.hybridStreak);
       o.basinMask = GetOptInt(env, args[1], "basinMask", o.basinMask);
       o.polishBlocks = GetOptBool(env, args[1], "polishBlocks", o.polishBlocks);
     }
@@ -2435,5 +2824,11 @@ NAPI_MODULE_INIT() {
   napi_value fn6;
   if (napi_create_function(env, "screenCandidates", NAPI_AUTO_LENGTH, ScreenCandidates, nullptr, &fn6) != napi_ok) return nullptr;
   if (napi_set_named_property(env, exports, "screenCandidates", fn6) != napi_ok) return nullptr;
+  napi_value fn7;
+  if (napi_create_function(env, "recombineStreams", NAPI_AUTO_LENGTH, RecombineStreams, nullptr, &fn7) != napi_ok) return nullptr;
+  if (napi_set_named_property(env, exports, "recombineStreams", fn7) != napi_ok) return nullptr;
+  napi_value fn8;
+  if (napi_create_function(env, "recombineLarge", NAPI_AUTO_LENGTH, RecombineLarge, nullptr, &fn8) != napi_ok) return nullptr;
+  if (napi_set_named_property(env, exports, "recombineLarge", fn8) != napi_ok) return nullptr;
   return exports;
 }

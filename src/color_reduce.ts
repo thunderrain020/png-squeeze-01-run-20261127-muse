@@ -114,6 +114,101 @@ export function samplesOf(rgba: Uint8Array, ct: number): Uint8Array {
   return out;
 }
 
+/**
+ * 2-opt refinement of the greedy co-occurrence ordering (V9 §3):
+ * reverse short segments (length <= 8) while the adjacency-weighted
+ * index-distance objective sum(adj[i][j] * |pos[i] - pos[j]|) strictly
+ * decreases. A reversal only changes cross pairs (one endpoint inside
+ * the segment, one outside — pairs inside keep their distance under
+ * reversal), so the delta is evaluated exactly over those pairs.
+ * Deterministic: fixed pass cap (10), ties keep the current order.
+ * Segment length is capped so the cost stays O(C^2) per pass even for
+ * C = 256 palettes.
+ */
+function tsp2optOrder(opaque: Colour[], width: number, height: number, rgba: Uint8Array): Colour[] {
+  const c = opaque.length;
+  if (c < 3) return cooccurOrder(opaque, width, height, rgba);
+  const greedy = cooccurOrder(opaque, width, height, rgba);
+  const adj = adjacencyMatrix(opaque, width, height, rgba);
+  const posInOpaque = new Map<number, number>();
+  opaque.forEach((col, i) => posInOpaque.set(col.word, i));
+  const order = greedy.map((col) => posInOpaque.get(col.word) as number);
+  const pos = new Int32Array(c);
+  const rebuildPos = (): void => {
+    for (let k = 0; k < c; k++) pos[order[k]] = k;
+  };
+  rebuildPos();
+  const inSeg = new Uint8Array(c);
+  for (let pass = 0; pass < 10; pass++) {
+    let improved = false;
+    for (let a = 0; a < c - 1; a++) {
+      for (let b = a + 1; b < Math.min(c, a + 8); b++) {
+        // Delta of reversing order[a..b]: only cross pairs change.
+        inSeg.fill(0);
+        for (let k = a; k <= b; k++) inSeg[order[k]] = 1;
+        let delta = 0;
+        for (let k = a; k <= b; k++) {
+          const u = order[k];
+          const newPos = a + b - k;
+          for (let v = 0; v < c; v++) {
+            if (inSeg[v]) continue;
+            const w = adj[u * c + v];
+            if (w === 0) continue;
+            delta += w * (Math.abs(newPos - pos[v]) - Math.abs(k - pos[v]));
+          }
+        }
+        if (delta < 0) {
+          for (let l = a, r = b; l < r; l++, r--) {
+            const tmp = order[l];
+            order[l] = order[r];
+            order[r] = tmp;
+          }
+          rebuildPos();
+          improved = true;
+        }
+      }
+    }
+    if (!improved) break;
+  }
+  return order.map((i) => opaque[i]);
+}
+
+/**
+ * Run-length ordering (V9 §3): sort opaque colours by the total pixels
+ * lying in horizontal/vertical runs of length >= 2 (descending), tie by
+ * frequency (descending), tie by word. Groups colours that form long
+ * runs, so filter-0 streams have long literal runs for LZ77.
+ */
+function runlenOrder(opaque: Colour[], width: number, height: number, rgba: Uint8Array): Colour[] {
+  const c = opaque.length;
+  const pos = new Map<number, number>();
+  opaque.forEach((col, i) => pos.set(col.word, i));
+  const run = new Uint32Array(c);
+  const u32 = wordsOf(rgba);
+  for (let y = 0; y < height; y++) {
+    const row = y * width;
+    let x = 0;
+    while (x < width) {
+      const i = pos.get(u32[row + x]);
+      let len = 1;
+      while (x + len < width && u32[row + x + len] === u32[row + x]) len++;
+      if (len >= 2 && i !== undefined) run[i] += len;
+      x += len;
+    }
+  }
+  for (let x = 0; x < width; x++) {
+    let y = 0;
+    while (y < height) {
+      const i = pos.get(u32[y * width + x]);
+      let len = 1;
+      while (y + len < height && u32[(y + len) * width + x] === u32[y * width + x]) len++;
+      if (len >= 2 && i !== undefined) run[i] += len;
+      y += len;
+    }
+  }
+  return [...opaque].sort((a, b) => run[pos.get(b.word) as number] - run[pos.get(a.word) as number] || b.count - a.count || a.word - b.word);
+}
+
 const lumOf = (c: Colour): number => 299 * c.r + 587 * c.g + 114 * c.b;
 
 /** 3D Morton (Z-order) code of an RGB triple, bits interleaved. */
@@ -131,7 +226,10 @@ export function mortonOf(r: number, g: number, b: number): number {
  * 'freq' (most frequent first), 'luma' (by luminance), 'morton' (3D
  * Z-order of RGB), 'cooccur' (greedy spatial adjacency: each next entry
  * maximises shared horizontal+vertical neighbours with entries already
- * placed — minimises |index(p) - index(neighbour)| across transitions).
+ * placed — minimises |index(p) - index(neighbour)| across transitions),
+ * 'tsp2opt' (V9: cooccur greedy + 2-opt segment-reversal refinement of
+ * the adjacency-weighted index-distance objective), 'runlen' (V9:
+ * colours by total pixels in runs of length >= 2, descending).
  */
 export function paletteOrder(colours: Colour[], order: string, width: number, height: number, rgba: Uint8Array): Colour[] {
   const transparent = colours.filter((c) => c.a !== 255).sort((x, y) => x.a - y.a || x.word - y.word);
@@ -145,6 +243,10 @@ export function paletteOrder(colours: Colour[], order: string, width: number, he
     rest = [...opaque].sort((x, y) => mortonOf(x.r, x.g, x.b) - mortonOf(y.r, y.g, y.b) || x.word - y.word);
   } else if (order === 'cooccur') {
     rest = cooccurOrder(opaque, width, height, rgba);
+  } else if (order === 'tsp2opt') {
+    rest = tsp2optOrder(opaque, width, height, rgba);
+  } else if (order === 'runlen') {
+    rest = runlenOrder(opaque, width, height, rgba);
   } else {
     throw new Error(`unknown palette order ${order}`);
   }
@@ -282,7 +384,7 @@ export function formsOf(rgba: Uint8Array, width: number, height: number): Form[]
   const forms: Form[] = [];
   if (a.colours !== null) {
     if (!a.grey || a.colours.length <= 64) {
-      for (const order of ['freq', 'luma', 'morton', 'cooccur']) {
+      for (const order of ['freq', 'luma', 'morton', 'cooccur', 'tsp2opt', 'runlen']) {
         forms.push(paletteForm(rgba, a.colours, order, width, height));
       }
     }

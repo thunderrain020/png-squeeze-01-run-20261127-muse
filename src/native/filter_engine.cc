@@ -1123,6 +1123,39 @@ std::vector<ScreenCandidate> ScreenCandidates(const uint8_t* samples, int width,
     }
     push("brute6", std::move(stream));
   }
+  // tok5 (V9): per-row 5-filter stream scored by the token-distribution
+  // model (ViterbiRowScorer: greedy LZ77 walk against the 32 KiB already
+  // written, per-row adaptive literal costs) instead of zlib-6 dict
+  // sizing (brute6). Same rolling-history idea as the band
+  // recombination, at row granularity. UNTRIMMED ONLY: it wins a screen
+  // (practice i007, -109 B) but costs ~4 s/set of per-row scoring, and
+  // the ship config's runtime budget is already spent by the
+  // recombination — the 4 s buys more safety margin than the 109 B
+  // buys score. Kept here for holdout analysis.
+  if (!trimmed) {
+    std::vector<uint8_t> stream((size_t)height * stride);
+    std::vector<uint8_t> trial((size_t)stride);
+    ViterbiRowScorer scorer;
+    for (int r = 0; r < height; r++) {
+      size_t off = (size_t)r * stride;
+      size_t ctxStart = off > 32768 ? off - 32768 : 0;
+      scorer.SetWindow(stream.data() + ctxStart, off - ctxStart);
+      int bestF = 0;
+      int64_t bestScore = INT64_MAX;
+      for (int f = 0; f < 5; f++) {
+        trial[0] = (uint8_t)f;
+        std::memcpy(&trial[1], tab.row(r, f), (size_t)rowBytes);
+        int64_t s = scorer.ScoreRow(trial.data(), (size_t)stride);
+        if (s < bestScore) {
+          bestScore = s;
+          bestF = f;
+        }
+      }
+      stream[off] = (uint8_t)bestF;
+      std::memcpy(&stream[off + 1], tab.row(r, bestF), (size_t)rowBytes);
+    }
+    push("tok5", std::move(stream));
+  }
   // hyst4 (V8): per-row zlib-4 with the 32 KiB already written as
   // dictionary, keeping the current filter unless another beats it by
   // more than a margin. Untrimmed only: it reaches #2-#3 in screens
@@ -1215,4 +1248,70 @@ std::vector<ScreenCandidate> ScreenCandidates(const uint8_t* samples, int width,
     }
   }
   return out;
+}
+
+// ---- 16-row token-distribution band recombination (V9 §2) ----
+// For each bandH-row band, score every candidate plan's band bytes with
+// the token-distribution model (StripScorer: greedy LZ77 + entropy
+// bit-cost, rolling 32 KiB window = the recombined bytes already
+// chosen) and splice the lowest-cost plan's rows into one stream.
+// Deterministic: fixed band grid, ties keep the lowest plan index.
+RecombineResult RecombineStreams(const std::vector<std::vector<uint8_t>>& plans,
+                                 int height, int stride, int bandH) {
+  RecombineResult res;
+  if (plans.empty() || height <= 0 || stride <= 0 || bandH <= 0) return res;
+  const size_t n = (size_t)height * (size_t)stride;
+  for (const auto& p : plans) {
+    if (p.size() != n) return res;
+  }
+  res.stream.reserve(n);
+  StripScorer scorer;
+  const int nb = (height + bandH - 1) / bandH;
+  for (int b = 0; b < nb; b++) {
+    int r0 = b * bandH;
+    int r1 = std::min(height, r0 + bandH);
+    int rows = r1 - r0;
+    size_t off = (size_t)r0 * stride;
+    size_t len = (size_t)rows * stride;
+    size_t wStart = res.stream.size() > 32768 ? res.stream.size() - 32768 : 0;
+    scorer.SetWindow(std::vector<uint8_t>(res.stream.begin() + (ptrdiff_t)wStart, res.stream.end()));
+    int bestP = 0;
+    int64_t bestScore = INT64_MAX;
+    for (size_t pi = 0; pi < plans.size(); pi++) {
+      const uint8_t* band = plans[pi].data() + off;
+      scorer.SetStripFreq(band, len);
+      int64_t s = scorer.ScoreStrip(band, len);
+      if (s < bestScore) {
+        bestScore = s;
+        bestP = (int)pi;
+      }
+    }
+    res.choices.push_back(bestP);
+    res.stream.insert(res.stream.end(), plans[bestP].data() + off,
+                      plans[bestP].data() + off + len);
+  }
+  return res;
+}
+
+// Lightweight recombination for large forms (V9 §2.3): only a trimmed
+// 4-plan pool (const-0, const-4/Paeth, banded16-fwd, banded8-fwd) is
+// built — no zlib-6 sizing of 18 candidates, no Viterbi/ms passes —
+// then recombined per bandH rows. Cheaper than the full trimmed screen
+// that the 150k skip exists to avoid.
+RecombineResult RecombineLargePlans(const uint8_t* samples, int width,
+                                    int height, int bpp, int bandH) {
+  FilterTable tab = BuildFilterTable(samples, width, height, bpp);
+  const int stride = tab.stride;
+  std::vector<std::vector<uint8_t>> plans;
+  for (int f : {0, 4}) {
+    std::vector<uint8_t> filters((size_t)height, (uint8_t)f);
+    plans.push_back(BuildStreamFromTable(tab, filters.data()));
+  }
+  ZlibSizer sizer;
+  for (int band : {16, 8}) {
+    std::vector<uint8_t> stream((size_t)height * stride, 0);
+    BandedPass(tab, samples, band, true, sizer, stream);
+    plans.push_back(std::move(stream));
+  }
+  return RecombineStreams(plans, height, stride, bandH);
 }

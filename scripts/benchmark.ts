@@ -36,6 +36,17 @@ const manifest = JSON.parse(readFileSync(manifestPath, 'utf8')) as {
 
 const grouped = (n: number): string => String(n).replace(/\B(?=(\d{3})+(?!\d))/g, ',');
 
+// V9 experiment flags (env overrides; when unset, DEFAULT_OPTS wins):
+// PNG_V9_RECOMBINE=1/0, PNG_V9_RECOMB_BANDH=8, PNG_V9_PALRECOMB=1/0,
+// PNG_V9_RECOMB_LARGE=1/0.
+const benchOpts = {
+  ...DEFAULT_OPTS,
+  ...(process.env.PNG_V9_RECOMBINE !== undefined ? { recombine: process.env.PNG_V9_RECOMBINE === '1' } : {}),
+  ...(process.env.PNG_V9_RECOMB_BANDH !== undefined ? { recombineBandH: parseInt(process.env.PNG_V9_RECOMB_BANDH, 10) } : {}),
+  ...(process.env.PNG_V9_PALRECOMB !== undefined ? { paletteRecombine: process.env.PNG_V9_PALRECOMB === '1' } : {}),
+  ...(process.env.PNG_V9_RECOMB_LARGE !== undefined ? { recombineLarge: process.env.PNG_V9_RECOMB_LARGE === '1' } : {}),
+};
+
 let totalScore = 0;
 let totalBytes = 0;
 let totalScale = 0;
@@ -54,7 +65,7 @@ for (const inst of manifest.instances) {
   const rawPaeth = filterImage(image.rgba, image.width, image.height, 4, 4);
   const baselinePng = encodePng(image.width, image.height, { colourType: 6, plte: null, trns: null }, deflateSync(rawPaeth, { level: 9 }));
   const t0 = performance.now();
-  const result = compressImage(image.rgba, image.width, image.height, DEFAULT_OPTS);
+  const result = compressImage(image.rgba, image.width, image.height, benchOpts);
   const t1 = performance.now();
   const ms = t1 - t0;
   // Exactness + kit score via the kit's own checker.
