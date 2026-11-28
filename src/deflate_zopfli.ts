@@ -949,10 +949,23 @@ function loadNative(): NativeAddon | null {
  * (3x worse on bytes both sets: +1,003,482 B practice / +1,320,951 B
  * fresh for -1.2/-16.4 s) — the chain finder stays. maxChain 512/256
  * also rejected (lose 2.1-4.2 kB for 3-6 s).
+ * V8: perBlockIter 4 (measured -605 B practice / -3,077 B fresh for
+ * +3.4 s/+3.0 s under V7 opts) + polishBlocks (block-split hill-climb,
+ * -828 B / -537 B for +4.5 s/+4.2 s with the prefix-frequency cost).
  */
-export const NATIVE_OPTS_SMALL: OptimalOpts = { maxChain: 1024, goodLen: 258, iterations: 2, splitDepth: 5, minSplit: 512, hashBytes: 3, breakLen: 0, hashBits: 19, reparse: true, maxBlocks: 30, head2: true, entropyModel: true, packageMerge: false, perturb: false, ringPrev: true, mergeBlocks: true, perBlockIter: 2, runAwareSplit: true };
-export const NATIVE_OPTS_MEDIUM: OptimalOpts = { maxChain: 1024, goodLen: 258, iterations: 2, splitDepth: 5, minSplit: 512, hashBytes: 3, breakLen: 0, hashBits: 19, reparse: true, maxBlocks: 30, head2: true, entropyModel: true, packageMerge: false, perturb: false, ringPrev: true, mergeBlocks: true, perBlockIter: 2, runAwareSplit: true };
-export const NATIVE_OPTS_LARGE: OptimalOpts = { maxChain: 1024, goodLen: 258, iterations: 2, splitDepth: 5, minSplit: 512, hashBytes: 3, breakLen: 0, hashBits: 19, reparse: true, maxBlocks: 30, head2: true, entropyModel: true, packageMerge: false, perturb: false, ringPrev: true, mergeBlocks: true, perBlockIter: 2, runAwareSplit: true };
+export const NATIVE_OPTS_SMALL: OptimalOpts = { maxChain: 1024, goodLen: 258, iterations: 2, splitDepth: 5, minSplit: 512, hashBytes: 3, breakLen: 0, hashBits: 19, reparse: true, maxBlocks: 30, head2: true, entropyModel: true, packageMerge: false, perturb: false, ringPrev: true, mergeBlocks: true, perBlockIter: 4, runAwareSplit: true, polishBlocks: true };
+export const NATIVE_OPTS_MEDIUM: OptimalOpts = { maxChain: 1024, goodLen: 258, iterations: 2, splitDepth: 5, minSplit: 512, hashBytes: 3, breakLen: 0, hashBits: 19, reparse: true, maxBlocks: 30, head2: true, entropyModel: true, packageMerge: false, perturb: false, ringPrev: true, mergeBlocks: true, perBlockIter: 4, runAwareSplit: true, polishBlocks: true };
+export const NATIVE_OPTS_LARGE: OptimalOpts = { maxChain: 1024, goodLen: 258, iterations: 2, splitDepth: 5, minSplit: 512, hashBytes: 3, breakLen: 0, hashBits: 19, reparse: true, maxBlocks: 30, head2: true, entropyModel: true, packageMerge: false, perturb: false, ringPrev: true, mergeBlocks: true, perBlockIter: 4, runAwareSplit: true, polishBlocks: true };
+
+/**
+ * Tournament ranking opts (V8): the root-inserting Bt3Zip finder with a
+ * single global iteration and one per-block iteration. It is ~40% faster
+ * than the full chain pass and ranks the screen Top-4 the same as the
+ * chain on 3 of 4 mis-rank images (practice i006 off by 90 B); it is
+ * used ONLY to rank candidates — the winner is re-run with the full
+ * opts. bpp is set per stream by the caller.
+ */
+export const NATIVE_OPTS_TOURNAMENT: OptimalOpts = { maxChain: 1024, goodLen: 258, iterations: 1, splitDepth: 5, minSplit: 512, hashBytes: 3, breakLen: 0, hashBits: 19, reparse: true, maxBlocks: 30, head2: true, entropyModel: true, packageMerge: false, perturb: false, ringPrev: true, mergeBlocks: true, perBlockIter: 1, runAwareSplit: true, bt3root: true };
 
 /**
  * Cheap budgets for a tournament runner-up stream (V7): maxChain 512 +
@@ -1060,6 +1073,21 @@ export interface OptimalOpts {
   perBlockPerturb?: boolean;
   /** V7 (native only): binary-tree (BT3) match finder instead of the hash-chain walk. */
   bt3?: boolean;
+  /** V8 (native only): root-inserting BT3 (Bt3Zip) match finder — every
+      position inserted as the new root (fixes V7 leaf BT3's invisible
+      recent window). */
+  bt3root?: boolean;
+  /** V8 (native only): in the root-inserting BT3 descent, break at the
+      first node with dist > 32768 instead of continuing past it. */
+  bt3StopDist?: boolean;
+  /** V8 (native only): bytes per pixel of the filtered stream, for the
+      dual-stride bpp probe in the root-inserting BT3 finder. */
+  bpp?: number;
+  /** V8 (native only): cost-model seed basins run by ComputeParse
+      (bit 0 = fixed, bit 1 = Laplace, bit 2 = greedy-seed). Default 3. */
+  basinMask?: number;
+  /** V8 (native only): hill-climb polish of the block-split partition. */
+  polishBlocks?: boolean;
   /** V7 (native only): run-aware split candidates in SplitBlocks. */
   runAwareSplit?: boolean;
   /** Fractional-bit cost model in the DP. Default false. */

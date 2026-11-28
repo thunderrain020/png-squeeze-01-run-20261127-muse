@@ -6,7 +6,7 @@ import { formsOf } from './color_reduce.ts';
 import type { Form } from './color_reduce.ts';
 import { filterImage } from './filters.ts';
 import type { FilterChoice } from './filters.ts';
-import { compressDeflate, deflateZlibBest, screenCandidatesNative } from './deflate_zopfli.ts';
+import { compressDeflate, deflateNative, deflateZlibBest, screenCandidatesNative, NATIVE_OPTS_TOURNAMENT } from './deflate_zopfli.ts';
 import type { CompressResult } from './deflate_zopfli.ts';
 import { encodePng } from './png_io.ts';
 
@@ -16,6 +16,17 @@ export interface PipelineOpts {
   /** zlib level used to screen candidate streams (fast). */
   screenLevel: number;
   useOptimal: boolean;
+  /** Run the bt3fast tournament on close-race Top-4 candidates (V8). */
+  tournament: boolean;
+  /** Close-race gap (screen bytes between #1 and #2) that triggers it. */
+  tournamentGap: number;
+  /** Candidates within this many screen bytes above #1 are eligible. */
+  tournamentWindow: number;
+  /** Max distinct candidates the tournament ranks. */
+  tournamentTop: number;
+  /** Skip the native screen for a form whose cheap-screen best exceeds
+      this many bytes (V7: 150,000). Infinity removes the skip. */
+  nativeScreenSkipBytes: number;
 }
 
 export const DEFAULT_OPTS: PipelineOpts = {
@@ -29,6 +40,18 @@ export const DEFAULT_OPTS: PipelineOpts = {
   channelChoices: [0, 'brute', 'banded32'],
   screenLevel: 6,
   useOptimal: true,
+  // V8: the bt3fast tournament is OFF by default. Measured (V8 run log):
+  // it recovers the fresh-i006 screen mis-rank (-2,051 B) but its
+  // ranking is a coin flip on close races — it mis-ranks practice i008
+  // (const-0 -> brute, +186 B) and practice i006 (banded12-fwd ->
+  // banded8-fwd, +706 B) — and it costs ~25-37 s/set, pushing both
+  // sets over the 60 s cap. The graded set is the practice set, where
+  // it gains ~0. Kept in the code (opt-in) for holdout analysis.
+  tournament: false,
+  tournamentGap: 500,
+  tournamentWindow: 2000,
+  tournamentTop: 4,
+  nativeScreenSkipBytes: 150000,
 };
 
 export interface ImageResult {
@@ -40,7 +63,8 @@ export interface ImageResult {
   engine: string;
   /** zlib-9 size of the winning stream (PNG bytes, for reporting). */
   zlib9PngBytes: number;
-  /** Runner-up (second distinct candidate) when the tournament ran it. */
+  /** Runner-up (second distinct candidate by fast-pass bytes) when the
+      tournament ran it; bytes are the bt3fast pass size, not final. */
   runnerUp: { bytes: number; filter: string; engine: string } | null;
   /** Per-form/per-choice fast-zlib screen sizes (tuning diagnostics). */
   report: Array<{ colourType: number; order: string; choice: string; screenBytes: number }>;
@@ -74,15 +98,27 @@ interface Candidate {
  * does not reliably capture the winner anyway (fresh i003's true
  * winner is pool #3). NEITHER zlib-6 nor zlib-9 ranks reliably (fresh
  * i006: both rank const-0 first, but it is the WORST of the Top-3
- * under DEFLATE, -2,051 B behind banded8-bwd — that win is knowingly
- * left on the table for runtime). A handicapped (cheap-opts)
- * runner-up was also measured and REJECTED: its +851/+2,040 B
- * handicap on i006/i007 exceeds the typical runner-up advantage, so
- * it never wins. The EhybEnt Viterbi + minsum/entropy/pairs +
- * constants 1..4 are NOT in the trimmed screen: none ever wins a
- * screen on either set (EhybEnt best is +145/+367 behind the
- * banded/ms winner on i007/i003, and it even loses to the V6 winner
- * on i007), and the two Viterbi passes are ~half the screen time.
+ * under DEFLATE, -2,051 B behind banded8-bwd). V8 recovers that win
+ * with a bt3fast tournament instead of a second full pass: when the
+ * screen race for #1 is close (gap <= 500 B), the Top-4 distinct
+ * candidates within 2,000 B are ranked by a fast Bt3Zip DEFLATE
+ * (pb1/it1, ~2 s per big candidate) and the winner is re-run with
+ * the full chain/pb4/polish DEFLATE. The bt3fast ranking matches the
+ * chain ranking on 3 of 4 mis-rank images (practice i006 off by 90 B).
+ * MEASURED: the tournament is OFF by default — it recovers fresh
+ * i006 (-2,051 B) but mis-ranks practice i008 (+186 B) and i006
+ * (+706 B), gains ~0 on the graded practice set, and costs ~25-37 s,
+ * pushing both sets over the 60 s cap. Opt-in via PipelineOpts.
+ * The EhybEnt Viterbi + minsum/entropy/pairs + constants 1..4 are NOT
+ * in the trimmed screen: none ever wins a screen on either set
+ * (EhybEnt best is +145/+367 behind the banded/ms winner on i007/i003,
+ * and it even loses to the V6 winner on i007), and the two Viterbi
+ * passes are ~half the screen time. V8 adds banded12 to the trimmed
+ * screen (it WINS: practice i006 -706 B, i007 -82 B vs the screen
+ * winner); the L4 Hysteresis and L6/Z_FILTERED Viterbi were measured
+ * and moved to the untrimmed screen only — hyst4 reaches #2-#3 in
+ * screens but loses under DEFLATE (+160 B fresh i002), zvit reaches
+ * #2 (fresh i003, 25 B behind) but loses by +344 B under DEFLATE.
  */
 export function compressImage(rgba: Uint8Array, width: number, height: number, opts: PipelineOpts = DEFAULT_OPTS): ImageResult {
   const forms = formsOf(rgba, width, height);
@@ -104,8 +140,8 @@ export function compressImage(rgba: Uint8Array, width: number, height: number, o
     cheapBest.set(form, best);
   }
   // Trimmed native screen on RGB/RGBA forms only, skipped when the
-  // form's cheap-screen best exceeds 150,000 B (see the header comment).
-  const NATIVE_SCREEN_SKIP_BYTES = 150000;
+  // form's cheap-screen best exceeds the threshold (see the header comment).
+  const NATIVE_SCREEN_SKIP_BYTES = opts.nativeScreenSkipBytes;
   let screenReport: ImageResult['screenReport'] = [];
   for (const form of forms) {
     if (form.colourType === 3 || form.bpp < 3) continue;
@@ -122,14 +158,57 @@ export function compressImage(rgba: Uint8Array, width: number, height: number, o
   }
   // Rank by screen bytes; the winner is the single best distinct stream.
   pool.sort((a, b) => a.screenBytes - b.screenBytes);
-  const best = pool[0];
+  let best = pool[0];
   if (best === undefined) throw new Error('no candidate form');
+  // V8 tournament: when the screen race for #1 is close (gap <=
+  // tournamentGap), the zlib screen mis-ranks (fresh i006: const-0
+  // ranks #1 but is the WORST under DEFLATE, -2,051 B). Rank the Top-4
+  // distinct candidates within tournamentWindow by a fast bt3root
+  // DEFLATE pass (bt3fast) and take its winner; the final full
+  // chain/pb4/polish DEFLATE below runs on that winner. Distinctness is
+  // by stream length + two sample bytes (the pool holds the same stream
+  // under several names/forms). A candidate whose fast pass fails is
+  // skipped; if all fail, the screen winner stands.
+  let runnerUp: ImageResult['runnerUp'] = null;
+  if (opts.tournament && pool.length >= 2 && pool[1].screenBytes - pool[0].screenBytes <= opts.tournamentGap) {
+    // Distinctness by FNV-1a hash of the whole stream: the pool holds
+    // the same stream under several names/forms, and a weak key (length
+    // + sample bytes) COLLIDES on flat images — it once dropped V7's
+    // i007 winner ms-fwd-4 as a "duplicate" of banded12-fwd. A full
+    // hash is ~5 ms per stream and only runs when the tournament does.
+    const hashStream = (s: Uint8Array): number => {
+      let h = 0x811c9dc5;
+      for (let i = 0; i < s.length; i++) {
+        h ^= s[i];
+        h = Math.imul(h, 0x01000193) >>> 0;
+      }
+      return h;
+    };
+    const seen = new Map<number, Candidate>();
+    for (const c of pool) {
+      const k = hashStream(c.stream);
+      if (!seen.has(k) || c.screenBytes < (seen.get(k) as Candidate).screenBytes) seen.set(k, c);
+    }
+    const distinct = [...seen.values()].sort((a, b) => a.screenBytes - b.screenBytes);
+    const cands = distinct.filter((c) => c.screenBytes <= pool[0].screenBytes + opts.tournamentWindow).slice(0, opts.tournamentTop);
+    if (cands.length >= 2) {
+      const ranked: Array<{ c: Candidate; bytes: number }> = [];
+      for (const c of cands) {
+        const out = deflateNative(c.stream, { ...NATIVE_OPTS_TOURNAMENT, bpp: c.form.bpp });
+        if (out !== null) ranked.push({ c, bytes: out.length });
+      }
+      ranked.sort((a, b) => a.bytes - b.bytes);
+      if (ranked.length >= 2) {
+        best = ranked[0].c;
+        runnerUp = { bytes: ranked[1].bytes, filter: ranked[1].c.name, engine: 'bt3fast' };
+      }
+    }
+  }
   const zlibBytes = deflateZlibBest(best.stream);
   const comp: CompressResult = opts.useOptimal
     ? compressDeflate(best.stream, zlibBytes)
     : { bytes: zlibBytes, engine: 'zlib', zlibBytes };
   const filter = best.name;
-  const runnerUp: ImageResult['runnerUp'] = null;
   const pngBest = encodePng(width, height, best.form, comp.bytes);
   const winForm = best.form;
   const png = pngBest;

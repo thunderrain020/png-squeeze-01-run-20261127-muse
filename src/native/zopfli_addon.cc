@@ -410,6 +410,27 @@ struct Opts {
   /** V7: add run-aware split candidates (starts/ends of len >= 32
       matches) to SplitBlocks' candidate grid. */
   bool runAwareSplit = false;
+  /** V8: root-inserting BT3 (Bt3Zip) match finder instead of the
+      leaf-inserting V7 BT3 or the hash-chain walk. Every position is
+      inserted as the new root; the descent splits the old tree. */
+  bool bt3root = false;
+  /** V8: in the root-inserting BT3 descent, break at the first node
+      with dist > 32768 instead of continuing past it (Thunder's
+      literal spec; the default continues, since a suffix BST is
+      ordered by suffix, not recency). */
+  bool bt3StopDist = false;
+  /** V8: bytes per pixel of the filtered stream (for the dual-stride
+      bpp probe in the root-inserting BT3 finder). */
+  int bpp = 4;
+  /** V8: descent step cap in the root-inserting BT3 finder (48). */
+  int bt3Steps = 48;
+  /** V8: which cost-model seed basins ComputeParse runs (bit 0 = fixed,
+      bit 1 = Laplace, bit 2 = greedy-seed). Default 3 (fixed + Laplace).
+      The minimum-bit parse across enabled basins is kept. */
+  int basinMask = 3;
+  /** V8: hill-climb polish of SplitBlocks' partition (boundary shifts,
+      splits, merges) with exact block costs. Default off. */
+  bool polishBlocks = false;
 };
 
 // Length of the longest common prefix of data[a..] and data[b..],
@@ -719,6 +740,188 @@ static Matches FindMatchesBT3(const uint8_t* data, size_t n, const Opts& o) {
   return m;
 }
 
+// ---- Root-inserting BT3 (Bt3Zip) match finder (V8) ----
+// Fix for V7's leaf-inserting BT3: V7 only inserted a position when its
+// descent reached an empty slot, capped at 32 steps, and head[h] was only
+// set for an empty bucket — so the root was the OLDEST position and newer
+// positions were never inserted once a bucket's tree got deep, hiding the
+// entire recent 32 KiB window (measured 2.7-3.1x worse bytes).
+// Here every position i becomes the new root (head[h] = i): the descent
+// from the old root (up to kBtSteps = 48) both collects match candidates
+// and splits the old tree along the comparison path into left[i]
+// (smaller suffixes) and right[i] (larger suffixes) via ptr0/ptr1, so
+// every position is inserted and the most recent positions sit at the
+// top of the tree. If the step cap is hit, the unvisited remainder is
+// classified once and attached to the proper side, so no position is
+// ever lost. Out-of-window nodes (dist > 32768) are skipped as
+// candidates but the descent continues past them by default (a suffix
+// BST is ordered by suffix, not recency, so an out-of-window node can
+// still have in-window descendants); bt3StopDist = 1 breaks the descent
+// at the first such node instead (Thunder's literal spec), measured
+// separately. Dual-stride: a direct probe of i - bpp (bpp >= 3) plus a
+// secondary bpp-stride hash chain (hash of data[i], data[i+bpp],
+// data[i+2*bpp], walk cap 8), so pixel-aligned matches are always in
+// the milestone frontier. Deterministic: fixed step caps, fixed
+// tie-breaking (same as V7's BT3).
+static Matches FindMatchesBt3Root(const uint8_t* data, size_t n, const Opts& o) {
+  const int hashSize = 1 << o.hashBits;
+  const int hashMask = hashSize - 1;
+  auto hashAt = [&](size_t i) -> int {
+    if (o.hashBytes == 4) {
+      uint8_t b3 = i + 3 < n ? data[i + 3] : 0;
+      return ((data[i] << 12) ^ (data[i + 1] << 8) ^ (data[i + 2] << 4) ^ b3) & hashMask;
+    }
+    return ((data[i] << 10) ^ (data[i + 1] << 5) ^ data[i + 2]) & hashMask;
+  };
+  const int bpp = o.bpp >= 1 ? o.bpp : 4;
+  auto hashBppAt = [&](size_t i) -> int {
+    uint8_t b1 = i + (size_t)bpp < n ? data[i + bpp] : 0;
+    uint8_t b2 = i + 2 * (size_t)bpp < n ? data[i + 2 * bpp] : 0;
+    return ((data[i] << 10) ^ (b1 << 5) ^ b2) & hashMask;
+  };
+  std::vector<int32_t> head(hashSize, -1);
+  std::vector<int32_t> left(n, -1), right(n, -1);
+  std::vector<int32_t> headBpp;
+  std::vector<int32_t> prevBpp;
+  if (bpp >= 3) {
+    headBpp.assign(hashSize, -1);
+    prevBpp.assign(n, -1);
+  }
+  std::vector<uint16_t> same(n + 1, 0);
+  for (size_t ii = n; ii-- > 0;) {
+    size_t i = ii;
+    same[i] = (i + 1 < n && data[i] == data[i + 1])
+        ? (uint16_t)std::min<int>(same[i + 1] + 1, 258)
+        : 1;
+  }
+  const int kBtSteps = o.bt3Steps > 0 ? o.bt3Steps : 48;
+  const int kBppChain = 8;
+  Matches m;
+  m.milLen.assign(n * kMilPerPos, 0);
+  m.milDist.assign(n * kMilPerPos, 0);
+  m.nMil.assign(n, 0);
+  int cLen[64];
+  int cDist[64];
+  for (size_t i = 0; i + 2 < n; i++) {
+    int h = hashAt(i);
+    int maxLen = (int)std::min<size_t>(258, n - i);
+    int nc = 0;
+    // A run's best match is at distance 1; record it directly (the
+    // descent may never visit the neighbouring position). Only valid
+    // when the run continues backward (data[i-1] == data[i]): at a run
+    // start the distance-1 "match" would reference a different byte.
+    if (same[i] >= 3 && i > 0 && data[i - 1] == data[i]) {
+      cLen[nc] = std::min<int>(same[i], maxLen);
+      cDist[nc] = 1;
+      nc++;
+    }
+    // Dual-stride direct probe: the previous pixel's bytes.
+    if (bpp >= 3 && i >= (size_t)bpp) {
+      int len = ExtendMatch(data, i - (size_t)bpp, i, 0, maxLen);
+      if (len >= 3 && nc < 64) {
+        cLen[nc] = len;
+        cDist[nc] = bpp;
+        nc++;
+      }
+    }
+    // Dual-stride hash chain: positions sharing the bpp-stride 3-gram.
+    if (bpp >= 3) {
+      int32_t j = headBpp[hashBppAt(i)];
+      int steps2 = 0;
+      while (j >= 0 && steps2 < kBppChain) {
+        int dist = (int)i - (int)j;
+        if (dist > 32768) break;
+        int len = ExtendMatch(data, (size_t)j, i, 0, maxLen);
+        if (len >= 3 && nc < 64) {
+          cLen[nc] = len;
+          cDist[nc] = dist;
+          nc++;
+        }
+        if (len >= maxLen) break;
+        j = prevBpp[(size_t)j];
+        steps2++;
+      }
+    }
+    // Root-inserting descent + split. ptr0/ptr1 thread the nodes
+    // smaller / larger than suffix i into left[i] / right[i].
+    int32_t* ptr0 = &left[i];
+    int32_t* ptr1 = &right[i];
+    int32_t node = head[h];
+    int steps = 0;
+    while (node >= 0 && steps < kBtSteps) {
+      int dist = (int)i - (int)node;
+      if (dist > 32768) {
+        if (o.bt3StopDist) break;
+        // Out of window: skip as a candidate, but keep descending —
+        // its subtree may hold in-window positions.
+        // (No comparison is needed to descend: fall through to the
+        // comparison below, which also classifies the node.)
+      }
+      int len = ExtendMatch(data, (size_t)node, i, 0, maxLen);
+      if (len >= 3 && dist <= 32768 && nc < 64) {
+        cLen[nc] = len;
+        cDist[nc] = dist;
+        nc++;
+      }
+      steps++;
+      if (len >= maxLen) {
+        // Suffixes agree for maxLen bytes: the shorter suffix (the one
+        // ending the stream) is smaller; otherwise go right. No longer
+        // match exists at this position, so stop collecting after this
+        // node is attached and descended from — the split below still
+        // attaches the remainder.
+        if (i + (size_t)len >= n) {
+          *ptr1 = node;
+          ptr1 = &left[node];
+          node = left[node];
+        } else {
+          *ptr0 = node;
+          ptr0 = &right[node];
+          node = right[node];
+        }
+        break;
+      } else if (data[i + (size_t)len] < data[(size_t)node + len]) {
+        *ptr1 = node;
+        ptr1 = &left[node];
+        node = left[node];
+      } else {
+        *ptr0 = node;
+        ptr0 = &right[node];
+        node = right[node];
+      }
+    }
+    if (node >= 0) {
+      // Descent ended early (step cap, dist stop, or maxLen): classify
+      // the unvisited remainder once and attach it, so no position is
+      // ever lost from the tree. Its subtree rides along intact.
+      int len = ExtendMatch(data, (size_t)node, i, 0, maxLen);
+      bool iSmaller;
+      if (len >= maxLen) {
+        iSmaller = (i + (size_t)len >= n);
+      } else {
+        iSmaller = data[i + (size_t)len] < data[(size_t)node + len];
+      }
+      if (iSmaller) {
+        *ptr1 = node;
+      } else {
+        *ptr0 = node;
+      }
+    }
+    *ptr0 = -1;
+    *ptr1 = -1;
+    head[h] = (int32_t)i;
+    if (bpp >= 3) {
+      int h2 = hashBppAt(i);
+      prevBpp[i] = headBpp[h2];
+      headBpp[h2] = (int32_t)i;
+    }
+    int nm = BuildMilestones(cLen, cDist, nc, &m.milLen[i * kMilPerPos],
+                             &m.milDist[i * kMilPerPos]);
+    m.nMil[i] = (uint8_t)nm;
+  }
+  return m;
+}
+
 // ---- Cost model ----
 struct CostModel {
   int32_t litCost[256];
@@ -799,6 +1002,41 @@ static CostModel LaplaceCostModel(const uint8_t* data, size_t n) {
   for (int s = 0; s < 29; s++) lf[257 + s] = 1;
   std::vector<uint8_t> distLens(30, 5);
   return CostModelFromLengths(HuffmanLengths(lf, 15), distLens);
+}
+
+// Third basin seed (V8): literal/length/distance costs from a single
+// longest-match greedy pass over the milestones. Unlike the fixed and
+// Laplace seeds (which know nothing about the match structure), this one
+// carries the actual match-length and distance distribution, so its
+// iteration can converge to a different local optimum. Frequencies are
+// floored at 1 (as in Laplace) so no symbol is priced as impossible.
+// A single linear pass, far cheaper than a DP pass.
+static CostModel GreedyCostModel(const uint8_t* data, size_t n, const Matches& m) {
+  std::vector<uint32_t> lf(286, 0);
+  std::vector<uint32_t> df(30, 0);
+  size_t i = 0;
+  while (i < n) {
+    const int nr = m.nMil[i];
+    int L = 0;
+    int D = 0;
+    if (nr > 0) {
+      L = m.milLen[i * kMilPerPos + nr - 1];
+      D = m.milDist[i * kMilPerPos + nr - 1];
+      if (L > (int)(n - i)) L = (int)(n - i);
+    }
+    if (L >= 3) {
+      lf[257 + kLenSymOfLen[L]]++;
+      df[kDistSymOfDist[D]]++;
+      i += (size_t)L;
+    } else {
+      lf[data[i]]++;
+      i++;
+    }
+  }
+  lf[256]++;
+  for (int s = 0; s < 286; s++) if (lf[s] == 0) lf[s] = 1;
+  for (int s = 0; s < 30; s++) if (df[s] == 0) df[s] = 1;
+  return CostModelFromLengths(HuffmanLengths(lf, 15), HuffmanLengths(df, 15));
 }
 
 // ---- DP shortest-path parser ----
@@ -1263,6 +1501,176 @@ static std::vector<std::pair<int, int>> SplitBlocks(const Parse& p, int maxDepth
   return out;
 }
 
+// ---- Block-split polish (V8 §4, local search) ----
+// SplitBlocks is a greedy recursive best-split: it can stop at a partition
+// that is locally optimal at each node but not globally. This polish starts
+// from its output and hill-climbs with exact block costs (same
+// BlockCostsFromFreqs objective): shift each interior boundary by a fixed
+// set of offsets, split a block at its best grid/run-aware candidate, and
+// merge an adjacent pair when that helps. Every accepted move strictly
+// lowers the exact total, so the result is never worse than the greedy
+// partition; the move set, order and tie-breaking are fixed, so the
+// result is deterministic. Bounded to 4 passes.
+static std::vector<std::pair<int, int>> PolishBlocks(const Parse& p,
+    std::vector<std::pair<int, int>> blocks, int minSize, int maxBlocks) {
+  // Prefix frequencies on a 64-symbol grid: grid[k] holds the frequencies
+  // of symbols [0, 64k). The frequency of any segment [s,e) is then
+  // grid[e/64] - grid[s/64] plus at most 64 symbols walked at each end,
+  // so a segment cost is O(316) instead of O(span) — the naive RangeFreqs
+  // per segment made the polish cost +18s/+28s. Grid memory is ~2 MB
+  // for a 100k-symbol parse. The result is still guarded by the exact
+  // ExactTotalBits check in ComputeParse, so a cost error here can only
+  // cost time, never bytes.
+  const int kStride = 64;
+  const int nSym = p.count;
+  const int nGrid = nSym / kStride + 1;
+  std::vector<Freqs> grid(nGrid);
+  {
+    Freqs run;
+    run.litFreq.assign(286, 0);
+    run.distFreq.assign(30, 0);
+    grid[0] = run;
+    int g = 1;
+    for (int i = 0; i < nSym; i++) {
+      if (p.lit[i] >= 0) {
+        run.litFreq[p.lit[i]]++;
+        run.byteLen++;
+      } else {
+        run.litFreq[257 + kLenSymOfLen[p.len[i]]]++;
+        run.distFreq[kDistSymOfDist[p.dist[i]]]++;
+        run.extraBits += kLenExtra[kLenSymOfLen[p.len[i]]] + kDistExtra[kDistSymOfDist[p.dist[i]]];
+        run.byteLen += p.len[i];
+      }
+      if ((i + 1) % kStride == 0 && g < nGrid) {
+        grid[g] = run;
+        g++;
+      }
+    }
+    if (g < nGrid) grid[g] = run;
+  }
+  auto freqOf = [&](int s, int e) -> Freqs {
+    Freqs f;
+    f.litFreq.assign(286, 0);
+    f.distFreq.assign(30, 0);
+    const Freqs& ge = grid[e / kStride];
+    const Freqs& gs = grid[s / kStride];
+    for (int i = 0; i < 286; i++) f.litFreq[i] = ge.litFreq[i] - gs.litFreq[i];
+    for (int i = 0; i < 30; i++) f.distFreq[i] = ge.distFreq[i] - gs.distFreq[i];
+    f.extraBits = ge.extraBits - gs.extraBits;
+    f.byteLen = ge.byteLen - gs.byteLen;
+    // Grid diff covers [64*(s/64), 64*(e/64)): subtract the symbols
+    // before s, add the symbols from 64*(e/64) to e.
+    auto addSym = [&](int i, int sign) {
+      if (p.lit[i] >= 0) {
+        f.litFreq[p.lit[i]] += sign;
+        f.byteLen += sign;
+      } else {
+        f.litFreq[257 + kLenSymOfLen[p.len[i]]] += sign;
+        f.distFreq[kDistSymOfDist[p.dist[i]]] += sign;
+        f.extraBits += sign * (kLenExtra[kLenSymOfLen[p.len[i]]] + kDistExtra[kDistSymOfDist[p.dist[i]]]);
+        f.byteLen += sign * p.len[i];
+      }
+    };
+    for (int i = (s / kStride) * kStride; i < s; i++) addSym(i, -1);
+    for (int i = (e / kStride) * kStride; i < e; i++) addSym(i, +1);
+    // RangeFreqs always counts the end-of-block symbol once per block;
+    // the grid accumulation does not, so set it here to match.
+    f.litFreq[256] = 1;
+    return f;
+  };
+  std::map<std::pair<int, int>, int> cache;
+  auto costOf = [&](int s, int e) -> int {
+    auto key = std::make_pair(s, e);
+    auto it = cache.find(key);
+    if (it != cache.end()) return it->second;
+    int v = BlockCostsFromFreqs(freqOf(s, e), nullptr);
+    cache[key] = v;
+    return v;
+  };
+  static const int kShifts[] = {1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024};
+  for (int pass = 0; pass < 4; pass++) {
+    bool improved = false;
+    // (a) Shift each interior boundary.
+    for (size_t bi = 0; bi + 1 < blocks.size(); bi++) {
+      int s = blocks[bi].first;
+      int x = blocks[bi].second;
+      int e = blocks[bi + 1].second;
+      int cur = costOf(s, x) + costOf(x, e);
+      int bestX = x;
+      int bestCost = cur;
+      for (int d : kShifts) {
+        for (int nx : {x - d, x + d}) {
+          if (nx - s < minSize || e - nx < minSize) continue;
+          int c = costOf(s, nx) + costOf(nx, e);
+          if (c < bestCost) {
+            bestCost = c;
+            bestX = nx;
+          }
+        }
+      }
+      if (bestX != x) {
+        blocks[bi].second = bestX;
+        blocks[bi + 1].first = bestX;
+        improved = true;
+      }
+    }
+    // (b) Split a block at its best candidate (midpoint, coarse grid,
+    // long-match boundaries), if it strictly helps and the block cap
+    // allows it.
+    if ((int)blocks.size() < maxBlocks) {
+      for (size_t bi = 0; bi < blocks.size(); bi++) {
+        int s = blocks[bi].first;
+        int e = blocks[bi].second;
+        if (e - s < minSize * 2) continue;
+        int whole = costOf(s, e);
+        int span = e - s;
+        int step = std::max(minSize, span / 32);
+        std::vector<int> cands;
+        cands.push_back((s + e) >> 1);
+        for (int mid = s + step; mid < e; mid += step) {
+          if (mid - s < minSize || e - mid < minSize) continue;
+          cands.push_back(mid);
+        }
+        for (int i = s; i < e; i++) {
+          if (p.lit[i] < 0 && p.len[i] >= 32) {
+            if (i - s >= minSize && e - i >= minSize) cands.push_back(i);
+            if (i + 1 - s >= minSize && e - (i + 1) >= minSize) cands.push_back(i + 1);
+          }
+        }
+        int bestMid = -1;
+        int bestCost = whole;
+        for (int mid : cands) {
+          int c = costOf(s, mid) + costOf(mid, e);
+          if (c < bestCost) {
+            bestCost = c;
+            bestMid = mid;
+          }
+        }
+        if (bestMid >= 0) {
+          blocks.insert(blocks.begin() + (int)bi + 1, {bestMid, e});
+          blocks[bi].second = bestMid;
+          improved = true;
+          if ((int)blocks.size() >= maxBlocks) break;
+        }
+      }
+    }
+    // (c) Merge an adjacent pair when that helps.
+    for (size_t bi = 0; bi + 1 < blocks.size(); bi++) {
+      int s = blocks[bi].first;
+      int x = blocks[bi].second;
+      int e = blocks[bi + 1].second;
+      if (costOf(s, e) < costOf(s, x) + costOf(x, e)) {
+        blocks[bi].second = e;
+        blocks.erase(blocks.begin() + (int)bi + 1);
+        improved = true;
+        if (bi > 0) bi--;
+      }
+    }
+    if (!improved) break;
+  }
+  return blocks;
+}
+
 // ---- Per-block re-parse ----
 static void ReparseBlocks(const uint8_t* data, const Matches& m, const Parse& parse,
                           const std::vector<std::pair<int, int>>& blocks,
@@ -1599,18 +2007,35 @@ static bool ComputeParse(const uint8_t* data, size_t n, const Opts& opts,
                          std::vector<std::pair<int, int>>& finalBlocks) {
   InitTables();
   g_usePackageMerge = opts.packageMerge;
-  Matches m = opts.bt3 ? FindMatchesBT3(data, n, opts) : FindMatches(data, n, opts);
-  // Dual basin: fixed seed and Laplace seed; keep the minimum-bit parse.
+  Matches m = opts.bt3root ? FindMatchesBt3Root(data, n, opts)
+              : opts.bt3 ? FindMatchesBT3(data, n, opts)
+                         : FindMatches(data, n, opts);
+  // Basins: fixed seed and Laplace seed; keep the minimum-bit parse.
   // The Laplace basin only runs on streams > 1 MB: it never wins on small
   // streams in practice (i001 0 B, i004 +2,122 B, i005 +3 B, i008 +22 B
   // with full block-cost accounting) and its extra DP passes cost ~1-2 s
   // per small image. Large streams are where it wins (i003 -2,878 B,
-  // i006 -9,652 B).
-  Parse parseA = IterateParse(data, n, m, FixedCostModel(), opts.iterations, opts.perturb, opts.entropyModel);
-  Parse parse = parseA;
-  if (n > 1000000) {
+  // i006 -9,652 B). V8 adds a greedy-seed basin (bit 2 of basinMask):
+  // its frequencies come from a longest-match greedy pass, so its
+  // iteration can converge to a different local optimum.
+  Parse parse;
+  bool haveParse = false;
+  if (opts.basinMask & 1) {
+    parse = IterateParse(data, n, m, FixedCostModel(), opts.iterations, opts.perturb, opts.entropyModel);
+    haveParse = true;
+  }
+  if ((opts.basinMask & 2) && n > 1000000) {
     Parse parseB = IterateParse(data, n, m, LaplaceCostModel(data, n), opts.iterations, opts.perturb, opts.entropyModel);
-    if (ExactParseBits(parseB) < ExactParseBits(parseA)) parse = parseB;
+    if (!haveParse || ExactParseBits(parseB) < ExactParseBits(parse)) parse = parseB;
+    haveParse = true;
+  }
+  if (opts.basinMask & 4) {
+    Parse parseG = IterateParse(data, n, m, GreedyCostModel(data, n, m), opts.iterations, opts.perturb, opts.entropyModel);
+    if (!haveParse || ExactParseBits(parseG) < ExactParseBits(parse)) parse = parseG;
+    haveParse = true;
+  }
+  if (!haveParse) {
+    parse = IterateParse(data, n, m, FixedCostModel(), opts.iterations, opts.perturb, opts.entropyModel);
   }
   std::vector<std::pair<int, int>> blocks;
   if (opts.splitDepth > 0) blocks = SplitBlocks(parse, opts.splitDepth, opts.minSplit, opts.maxBlocks, opts.runAwareSplit);
@@ -1618,6 +2043,10 @@ static bool ComputeParse(const uint8_t* data, size_t n, const Opts& opts,
   if (opts.mergeBlocks && blocks.size() > 1) {
     std::vector<std::pair<int, int>> merged = MergeAdjacentBlocks(parse, blocks);
     if (ExactTotalBits(parse, merged) <= ExactTotalBits(parse, blocks)) blocks = merged;
+  }
+  if (opts.polishBlocks && blocks.size() > 1) {
+    std::vector<std::pair<int, int>> polished = PolishBlocks(parse, blocks, opts.minSplit, opts.maxBlocks);
+    if (ExactTotalBits(parse, polished) <= ExactTotalBits(parse, blocks)) blocks = polished;
   }
   finalParse = parse;
   finalBlocks = blocks;
@@ -1735,6 +2164,12 @@ napi_value DeflateOptimal(napi_env env, napi_callback_info info) {  size_t argc 
       o.perBlockPerturb = GetOptBool(env, args[1], "perBlockPerturb", o.perBlockPerturb);
       o.bt3 = GetOptBool(env, args[1], "bt3", o.bt3);
       o.runAwareSplit = GetOptBool(env, args[1], "runAwareSplit", o.runAwareSplit);
+      o.bt3root = GetOptBool(env, args[1], "bt3root", o.bt3root);
+      o.bt3StopDist = GetOptBool(env, args[1], "bt3StopDist", o.bt3StopDist);
+      o.bpp = GetOptInt(env, args[1], "bpp", o.bpp);
+      o.bt3Steps = GetOptInt(env, args[1], "bt3Steps", o.bt3Steps);
+      o.basinMask = GetOptInt(env, args[1], "basinMask", o.basinMask);
+      o.polishBlocks = GetOptBool(env, args[1], "polishBlocks", o.polishBlocks);
     }
   }
   std::vector<uint8_t> out = DeflateOptimalNative((const uint8_t*)data, length, o);
@@ -1789,6 +2224,12 @@ napi_value DebugParse(napi_env env, napi_callback_info info) {
       o.perBlockPerturb = GetOptBool(env, args[1], "perBlockPerturb", o.perBlockPerturb);
       o.bt3 = GetOptBool(env, args[1], "bt3", o.bt3);
       o.runAwareSplit = GetOptBool(env, args[1], "runAwareSplit", o.runAwareSplit);
+      o.bt3root = GetOptBool(env, args[1], "bt3root", o.bt3root);
+      o.bt3StopDist = GetOptBool(env, args[1], "bt3StopDist", o.bt3StopDist);
+      o.bpp = GetOptInt(env, args[1], "bpp", o.bpp);
+      o.bt3Steps = GetOptInt(env, args[1], "bt3Steps", o.bt3Steps);
+      o.basinMask = GetOptInt(env, args[1], "basinMask", o.basinMask);
+      o.polishBlocks = GetOptBool(env, args[1], "polishBlocks", o.polishBlocks);
     }
   }
   Parse p;

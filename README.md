@@ -14,26 +14,26 @@ transparent pixels, which is never zeroed out.
 
 | Set | Score | Bytes | Scale | Runtime |
 | --- | --- | --- | --- | --- |
-| Kit practice (8 images) | 793,016 | 481,418 | 582,079 (82.7%) | ~48 s |
-| Fresh generated set, seed png-squeeze-bench-4 (8 images) | 776,831 | 790,759 | 915,356 (86.4%) | ~53 s |
+| Kit practice (8 images) | 794,469 | 479,891 | 582,079 (82.4%) | ~50 s |
+| Fresh generated set, seed png-squeeze-bench-4 (8 images) | 778,206 | 787,227 | 915,356 (86.0%) | ~54 s |
 
 Per-instance practice results (baseline = fixed-Paeth RGBA, zlib level 9):
 
 | ID | Theme | Colour type | Baseline | zlib-9 | This entry | Points |
 | --- | --- | --- | --- | --- | --- | --- |
-| i001 | flat | 3 palette | 25,099 | 12,497 | 10,465 | 818.3 |
-| i002 | rich | 2 RGB | 59,994 | 49,706 | 42,024 | 824.5 |
-| i003 | alpha | 6 RGBA | 107,297 | 106,092 | 89,501 | 780.3 |
-| i004 | grey | 0 grey | 159,860 | 106,248 | 95,106 | 759.6 |
-| i005 | flat | 3 palette | 30,157 | 16,552 | 14,281 | 823.3 |
-| i006 | rich | 2 RGB | 203,550 | 183,130 | 153,764 | 780.1 |
-| i007 | alpha | 6 RGBA | 78,176 | 60,554 | 54,361 | 769.6 |
-| i008 | grey | 0 grey | 44,018 | 24,900 | 21,916 | 788.3 |
+| i001 | flat | 3 palette | 25,099 | 12,497 | 10,436 | 819.7 |
+| i002 | rich | 2 RGB | 59,994 | 49,706 | 41,966 | 825.2 |
+| i003 | alpha | 6 RGBA | 107,297 | 106,092 | 89,167 | 782.4 |
+| i004 | grey | 0 grey | 159,860 | 106,248 | 94,827 | 761.3 |
+| i005 | flat | 3 palette | 30,157 | 16,552 | 14,270 | 823.7 |
+| i006 | rich | 2 RGB | 203,550 | 183,130 | 153,203 | 782.1 |
+| i007 | alpha | 6 RGBA | 78,176 | 60,554 | 54,154 | 771.7 |
+| i008 | grey | 0 grey | 44,018 | 24,900 | 21,868 | 789.5 |
 
 The live leaderboard top is 800,545. This entry trades a little size for
-a runtime safely inside the 60-second wall (48 s on the practice set
-across repeated runs — wall time is noisy on shared CPUs — 53 s on a
-freshly generated set) and a peak memory of 409 MB
+a runtime safely inside the 60-second wall (50 s on the practice set
+across repeated runs — wall time is noisy on shared CPUs — 54 s on a
+freshly generated set) and a peak memory of 408 MB
 against the 512 MB limit.
 
 ## How it works

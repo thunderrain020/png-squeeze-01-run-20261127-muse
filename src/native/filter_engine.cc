@@ -737,8 +737,13 @@ struct ZlibSizer {
   // (brute6 / banded selectors: the 32 KiB already written before the
   // trial row/band). Dictionary bytes are NOT part of the output.
   size_t SizeDict(const uint8_t* data, size_t n, int level, const uint8_t* dict, size_t dictLen) {
+    return SizeDictStrat(data, n, level, Z_DEFAULT_STRATEGY, dict, dictLen);
+  }
+  // V8: size with an explicit strategy (Z_FILTERED for the L6 Viterbi:
+  // per-row zlib costs with the filtered-data strategy).
+  size_t SizeDictStrat(const uint8_t* data, size_t n, int level, int strategy, const uint8_t* dict, size_t dictLen) {
     deflateReset(&strm);
-    deflateParams(&strm, level, Z_DEFAULT_STRATEGY);
+    deflateParams(&strm, level, strategy);
     if (dict != nullptr && dictLen > 0) deflateSetDictionary(&strm, dict, (uInt)dictLen);
     strm.next_in = const_cast<Bytef*>(data);
     strm.avail_in = (uInt)n;
@@ -749,6 +754,70 @@ struct ZlibSizer {
     return strm.total_out;
   }
 };
+
+// ---- L6 / Z_FILTERED Viterbi (V8) ----
+// Same 5-state DP as ViterbiPass, but each row's cost under each filter
+// is the ACTUAL zlib size at level 6 with Z_FILTERED strategy and the
+// 32 KiB reference window as preset dictionary — a far closer proxy for
+// the final DEFLATE cost than the greedy LZ77 walk (V6 Viterbi) or the
+// global-entropy literal costs (V7 EhybEnt), both of which were
+// rejected. Row costs are in 1/16-bit units (bytes * 8 bits * 16), so
+// the switch penalty is on the same scale as ViterbiPass.
+static std::vector<uint8_t> ZlibViterbiPass(const FilterTable& tab,
+                                            const std::vector<uint8_t>& refStream,
+                                            int switchPenaltyQ, bool forward) {
+  const int height = tab.height;
+  const int stride = tab.stride;
+  const int rowBytes = tab.rowBytes;
+  std::vector<uint8_t> filters((size_t)height, 0);
+  std::vector<std::vector<uint8_t>> back((size_t)height, std::vector<uint8_t>(5, 0));
+  int64_t dp[5];
+  for (int f = 0; f < 5; f++) dp[f] = 0;
+  ZlibSizer sizer;
+  std::vector<uint8_t> rowBuf((size_t)stride);
+  const size_t refLen = refStream.size();
+  for (int oi = 0; oi < height; oi++) {
+    int r = forward ? oi : height - 1 - oi;
+    size_t wStart, wLen;
+    if (forward) {
+      size_t rowOff = (size_t)r * stride;
+      wStart = rowOff > 32768 ? rowOff - 32768 : 0;
+      wLen = rowOff - wStart;
+    } else {
+      size_t rowOff = (size_t)(r + 1) * stride;
+      wStart = rowOff;
+      wLen = refLen > rowOff ? std::min<size_t>(32768, refLen - rowOff) : 0;
+    }
+    const uint8_t* dict = refStream.data() + wStart;
+    int64_t rowCost[5];
+    for (int f = 0; f < 5; f++) {
+      rowBuf[0] = (uint8_t)f;
+      std::memcpy(&rowBuf[1], tab.row(r, f), (size_t)rowBytes);
+      size_t sz = sizer.SizeDictStrat(rowBuf.data(), (size_t)stride, 6, Z_FILTERED, dict, wLen);
+      rowCost[f] = (int64_t)sz * 128;  // bytes -> bits -> 1/16-bit units
+    }
+    int64_t ndp[5];
+    for (int f = 0; f < 5; f++) {
+      int64_t best = INT64_MAX;
+      uint8_t bestG = 0;
+      for (int g = 0; g < 5; g++) {
+        int64_t c = dp[g] + (g == f ? 0 : (int64_t)switchPenaltyQ);
+        if (c < best) { best = c; bestG = (uint8_t)g; }
+      }
+      ndp[f] = rowCost[f] + best;
+      back[(size_t)r][f] = bestG;
+    }
+    for (int f = 0; f < 5; f++) dp[f] = ndp[f];
+  }
+  int bestF = 0;
+  for (int f = 1; f < 5; f++) if (dp[f] < dp[bestF]) bestF = f;
+  for (int oi = height - 1; oi >= 0; oi--) {
+    int r = forward ? oi : height - 1 - oi;
+    filters[(size_t)r] = (uint8_t)bestF;
+    bestF = back[(size_t)r][bestF];
+  }
+  return filters;
+}
 
 std::vector<uint8_t> BandRefine(const uint8_t* samples, int width, int height, int bpp,
                                 const uint8_t* initFilters, size_t initLen, int level) {
@@ -1054,8 +1123,48 @@ std::vector<ScreenCandidate> ScreenCandidates(const uint8_t* samples, int width,
     }
     push("brute6", std::move(stream));
   }
-  // Banded64/32/16/8, forward + backward (Dual-Start).
-  for (int band : {64, 32, 16, 8}) {
+  // hyst4 (V8): per-row zlib-4 with the 32 KiB already written as
+  // dictionary, keeping the current filter unless another beats it by
+  // more than a margin. Untrimmed only: it reaches #2-#3 in screens
+  // (fresh i002/i003) but LOSES under full DEFLATE both times (+160 B
+  // on fresh i002, far worse on fresh i003), so it never wins — keeping
+  // it in the trimmed screen would cost ~1 s/image of sizing for
+  // nothing. brute6 over-switches less than feared; the margin does
+  // not buy a better filter assignment.
+  if (!trimmed) {
+    std::vector<uint8_t> stream((size_t)height * stride);
+    std::vector<uint8_t> trial((size_t)stride);
+    const size_t kHystMargin = 8;
+    int curF = 0;
+    for (int r = 0; r < height; r++) {
+      size_t off = (size_t)r * stride;
+      size_t ctxStart = off > 32768 ? off - 32768 : 0;
+      const uint8_t* dict = stream.data() + ctxStart;
+      size_t dictLen = off - ctxStart;
+      trial[0] = (uint8_t)curF;
+      std::memcpy(&trial[1], tab.row(r, curF), (size_t)rowBytes);
+      size_t bestSize = sizer.SizeDict(trial.data(), trial.size(), 4, dict, dictLen);
+      int bestF = curF;
+      for (int f = 0; f < 5; f++) {
+        if (f == curF) continue;
+        trial[0] = (uint8_t)f;
+        std::memcpy(&trial[1], tab.row(r, f), (size_t)rowBytes);
+        size_t s = sizer.SizeDict(trial.data(), trial.size(), 4, dict, dictLen);
+        if (s + kHystMargin < bestSize) {
+          bestSize = s;
+          bestF = f;
+        }
+      }
+      stream[off] = (uint8_t)bestF;
+      std::memcpy(&stream[off + 1], tab.row(r, bestF), (size_t)rowBytes);
+      curF = bestF;
+    }
+    push("hyst4", std::move(stream));
+  }
+  // Banded64/32/16/12/8, forward + backward (Dual-Start). V8 adds 12:
+  // the 12-row band sits between the 16- and 8-row bands and wins on
+  // images whose structure changes every ~12 rows.
+  for (int band : {64, 32, 16, 12, 8}) {
     for (bool fwd : {true, false}) {
       std::vector<uint8_t> stream((size_t)height * stride, 0);
       BandedPass(tab, samples, band, fwd, sizer, stream);
@@ -1086,6 +1195,22 @@ std::vector<ScreenCandidate> ScreenCandidates(const uint8_t* samples, int width,
       GlobalLitCosts(ref, litQ);
       std::vector<uint8_t> filters = EhybEntViterbiPass(tab, samples, ref, litQ, switchQ, fwd);
       push(std::string("ehybent-") + (fwd ? "fwd" : "bwd"),
+           BuildStreamFromTable(tab, filters.data()));
+    }
+  }
+  // L6 / Z_FILTERED Viterbi fwd/bwd (V8): per-row zlib-6 Z_FILTERED costs
+  // with the 32 KiB reference window as dictionary, in the 5-state DP.
+  // Untrimmed only: it reaches #2 in a screen (fresh i003, 25 B behind
+  // banded16-fwd) but LOSES under full DEFLATE (+344 B), and is #4/#5
+  // (~7 kB behind) on fresh i002 — the zlib cost model ranks no better
+  // than the greedy walk, so the two passes (~1-2 s/image) are not
+  // worth keeping in the trimmed screen.
+  if (!trimmed) {
+    const int switchQ = switchPenaltyBits * 16;
+    for (bool fwd : {true, false}) {
+      const std::vector<uint8_t>& ref = fwd ? msFwd8 : msBwd8;
+      std::vector<uint8_t> filters = ZlibViterbiPass(tab, ref, switchQ, fwd);
+      push(std::string("zvit-") + (fwd ? "fwd" : "bwd"),
            BuildStreamFromTable(tab, filters.data()));
     }
   }

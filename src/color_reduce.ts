@@ -157,15 +157,15 @@ export function paletteOrder(colours: Colour[], order: string, width: number, he
  * the most horizontal+vertical adjacencies with already-placed colours.
  * C <= 256, so the O(C^2) greedy pass is trivial.
  */
-function cooccurOrder(opaque: Colour[], width: number, height: number, rgba: Uint8Array): Colour[] {
+/** Adjacency matrix between opaque colours: adj[i*c+j] counts horizontal
+ * + vertical neighbour pairs (i,j) in the image. Shared by cooccurOrder
+ * and the 2-opt refinement. */
+function adjacencyMatrix(opaque: Colour[], width: number, height: number, rgba: Uint8Array): Uint32Array {
   const c = opaque.length;
-  if (c === 0) return [];
   const pos = new Map<number, number>();
   opaque.forEach((col, i) => pos.set(col.word, i));
   const u32 = wordsOf(rgba);
-  // adj[i * c + j]: adjacencies between colour i and colour j.
   const adj = new Uint32Array(c * c);
-  const n = width * height;
   for (let y = 0; y < height; y++) {
     const row = y * width;
     for (let x = 0; x < width; x++) {
@@ -187,7 +187,13 @@ function cooccurOrder(opaque: Colour[], width: number, height: number, rgba: Uin
       }
     }
   }
-  void n;
+  return adj;
+}
+
+function cooccurOrder(opaque: Colour[], width: number, height: number, rgba: Uint8Array): Colour[] {
+  const c = opaque.length;
+  if (c === 0) return [];
+  const adj = adjacencyMatrix(opaque, width, height, rgba);
   const placed = new Uint8Array(c);
   const score = new Uint32Array(c); // adjacency to placed colours
   const out: Colour[] = [];
